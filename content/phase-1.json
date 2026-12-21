@@ -1,0 +1,1517 @@
+{
+  "id": "r1",
+  "title": "Phase 1: Foundations",
+  "topics": [
+    {
+      "id": "r1.0",
+      "title": "What Redis is",
+      "before": [],
+      "plain": "Redis is like a whiteboard next to your desk: you read and write on it much faster than you search a filing cabinet. It keeps data in memory as ready-made structures, such as lists and counters, and many app servers share it over the network. It can also copy the board to disk, so a restart does not wipe it.",
+      "subtopics": [
+        {
+          "id": "r1.0.sub.data-structure-server",
+          "label": "In-memory data structure server",
+          "details": "Redis is a server that keeps all its data in RAM (the main memory of the computer). Clients send commands over TCP to read and change values. Each value has a key (a unique name) and a type, such as a list or a hash. Each type has its own commands, so Redis changes the data inside the server. The client does not read, change and write back the full value. RAM is much faster than disk, so most commands finish in microseconds on the server.\n\nThe limit: the full dataset must fit in RAM. The name Redis means REmote DIctionary Server."
+        },
+        {
+          "id": "r1.0.sub.data-types",
+          "label": "Data types overview",
+          "details": "The core types are strings, hashes, lists, sets, sorted sets and streams. A string holds bytes, such as text, a number or a serialized object. A hash holds field-value pairs, like an object in code. A list keeps items in insertion order, a set keeps unique items, and a sorted set orders unique items by a score. A stream is an append-only log of events.\n\nRedis 8 also includes JSON, time series, probabilistic types (types that give approximate answers with little memory) and vector sets for similarity search. Redis 8.12 also lists arrays, a sparse list of strings that you address by index. HyperLogLog uses strings inside, and geospatial indexes use sorted sets. Bitmap commands create strings by default. Redis 8.12 can also store bitmaps as a compressed Roaring bitmap type. Phase 2 of this course covers each type."
+        },
+        {
+          "id": "r1.0.sub.event-loop",
+          "label": "Event loop and I/O threads",
+          "details": "Redis runs most commands on one main thread, one command at a time. An event loop (a loop that asks the operating system which connections have data) lets this thread serve thousands of clients. Redis uses I/O multiplexing: one system call, such as `epoll` on Linux, watches many sockets at the same time. Thus the thread never waits on one slow client. Only one command runs at a time, so each command is atomic: no other command sees a half-done change. The cost: one slow command, such as `KEYS` on a big database, stops all other clients.\n\nRedis 6.0 added I/O threads. These optional threads read requests, parse them and write replies for most clients. The main thread still runs the core commands. Redis 8.0 added a new I/O thread design.\n\nRedis measured 37% to 112% more throughput (operations each second) with 8 threads. The setting `io-threads` is 1 by default. Other threads do slow jobs, such as `fsync`, freeing big values and some Query Engine searches."
+        },
+        {
+          "id": "r1.0.sub.use-cases",
+          "label": "Use cases",
+          "details": "- **Cache:** keep copies of slow database results, with a TTL (time to live, an expiry time).\n- **Session store:** keep login sessions that many stateless app servers share. A stateless server keeps no user data in its own memory.\n- **Counters and rate limiters:** `INCR` adds 1 as one atomic step, so two clients never lose an update.\n- **Queues:** lists and streams hold jobs for workers.\n- **Leaderboards:** a sorted set keeps players in score order.\n- **Pub/Sub:** publish and subscribe. Redis sends each message to all clients that listen on a channel, and it does not keep the message.\n- **Vector search:** vector sets and the Redis Query Engine find items with similar embeddings (lists of numbers that describe meaning).\n\nPhase 4 covers these patterns in detail."
+        },
+        {
+          "id": "r1.0.sub.persistence",
+          "label": "Persistence in one line",
+          "details": "In-memory does not mean volatile (lost when the process stops). Redis can write its data to disk in two ways, alone or together. RDB snapshots make a full copy at intervals. An AOF (append-only file) logs each write. After a restart, Redis loads the data from these files.\n\nWith AOF and the default `appendfsync everysec`, a crash can lose about one second of writes. A pure cache often turns persistence off. Phase 5 covers persistence, replication and the other operational concerns."
+        },
+        {
+          "id": "r1.0.sub.licences-forks",
+          "label": "Licences and forks",
+          "details": "- **Redis 7.2 and earlier:** BSD 3-clause, a permissive open-source licence.\n- **Redis 7.4 (announced March 2024):** Redis Ltd. changed to a choice of RSALv2 (Redis Source Available License v2) or SSPLv1 (Server Side Public License v1). Both are source-available: you can read and change the code, but the OSI (Open Source Initiative) does not approve them.\n- **Redis 8.0 (May 2025):** Redis Ltd. added AGPLv3 (GNU Affero General Public License v3) as a third option. AGPLv3 is OSI-approved and copyleft: if you change the server and users connect to it over a network, you must offer them its source.\n- **Valkey:** in March 2024, contributors from Alibaba, Amazon, Ericsson, Google, Huawei and Tencent started Valkey from Redis 7.2.4. Oracle and Snap also supported it. It is a Linux Foundation project with the BSD licence.\n- **Dragonfly and KeyDB:** other multi-threaded servers that speak the Redis protocol. Dragonfly has its own source-available licence. KeyDB is a BSD fork of Redis that Snap owns.\n\nFor use inside your own company, all three Redis licences allow free use. RSALv2 forbids a managed service or a product that gives the functions of Redis to third parties. SSPLv1 makes a service provider publish the source of the full service."
+        },
+        {
+          "id": "r1.0.sub.product-names",
+          "label": "Redis product names",
+          "details": "- **Redis Open Source:** the free server, from Redis 8 on. Redis 7.4 used the name Redis Community Edition. Redis 7.2 and earlier used the name Redis OSS.\n- **Redis Software:** the paid, self-managed product of Redis Ltd., formerly Redis Enterprise. It adds Active-Active geo-replication, Redis Flex (RAM plus SSD) and a cluster manager.\n- **Redis Cloud:** the managed service of Redis Ltd. on AWS, Azure and Google Cloud.\n- **Redis Stack:** the old bundle of Redis with modules such as JSON and search. Redis 8 includes these modules. The Redis Stack repository announced the end of maintenance releases in December 2025.\n\nThis course uses Redis Open Source 8.x. Cloud services, such as Amazon ElastiCache, can also run Redis or Valkey for you."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r1.0.link.data-types-docs",
+            "title": "Redis data types",
+            "url": "https://redis.io/docs/latest/develop/data-types/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "Calls Redis a data structure server and gives one short paragraph for each data type, from strings to vector sets. Each paragraph links to a full tutorial and the command list. It does not explain memory use, the event loop or persistence.",
+            "covers": [
+              "In-memory data structure server",
+              "Data types overview"
+            ]
+          },
+          {
+            "id": "r1.0.link.redis-faq",
+            "title": "Redis FAQ",
+            "url": "https://redis.io/docs/latest/develop/get-started/faq/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "Explains how Redis differs from other key-value stores, why it keeps all data in RAM and how it still writes to disk. It also gives memory sizes for one million keys and the answer to the question about many CPU cores. The section about threads is old: it mentions only Redis 4.0 and does not describe I/O threads.",
+            "covers": [
+              "In-memory data structure server",
+              "Persistence in one line",
+              "Event loop and I/O threads"
+            ]
+          },
+          {
+            "id": "r1.0.link.bytebytego-use-cases",
+            "title": "How can Redis be used?",
+            "url": "https://bytebytego.com/guides/how-can-redis-be-used/",
+            "source": "ByteByteGo",
+            "type": "article",
+            "date": "no date on page (checked 2026-12-21)",
+            "visual": "diagram",
+            "about": "One diagram with ten use cases: session, cache, distributed lock, counter, rate limiter, global ID, shopping cart, user retention, message queue and ranking. Each use case names the data type behind it. It does not explain the risks of each pattern, and it does not mention Pub/Sub or vector search.",
+            "covers": [
+              "Use cases"
+            ]
+          },
+          {
+            "id": "r1.0.link.bytebytego-single-thread-video",
+            "title": "System Design: Why is single-threaded Redis so fast?",
+            "url": "https://www.youtube.com/watch?v=5TRFpFBccQM",
+            "source": "ByteByteGo (YouTube)",
+            "type": "video",
+            "date": "2022-08-10",
+            "visual": "video",
+            "about": "An animated video of about 3.5 minutes. It gives three reasons for the speed of Redis: data in RAM, I/O multiplexing with one thread, and efficient data structures. It comes before Redis 8, so it does not show the new I/O thread design. It does not cover persistence or licences.",
+            "covers": [
+              "Event loop and I/O threads",
+              "In-memory data structure server"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r1.0.link.redis-licenses",
+            "title": "Licenses",
+            "url": "https://redis.io/legal/licenses/",
+            "source": "Redis Ltd.",
+            "type": "reference",
+            "date": "current page (checked 2026-12-21)",
+            "visual": "",
+            "about": "The official licence page. A table shows the licence and the product name for each version. Redis 7.2 has BSD, 7.4 has RSALv2 or SSPLv1, and Redis 8 adds AGPLv3 as a third choice. A FAQ explains the reasons and who the AGPLv3 option affects. It does not cover forks except in a marketing answer, and it gives no legal advice for your case.",
+            "covers": [
+              "Licences and forks",
+              "Redis product names"
+            ]
+          },
+          {
+            "id": "r1.0.link.dual-licence-announcement",
+            "title": "Redis Adopts Dual Source-Available Licensing",
+            "url": "https://redis.io/blog/redis-adopts-dual-source-available-licensing/",
+            "source": "Redis blog",
+            "type": "article",
+            "date": "2024-03-20",
+            "visual": "",
+            "about": "The original announcement of the move from BSD to RSALv2 and SSPLv1 from Redis 7.4. A long FAQ explains who the change affects, the meaning of a competitive offering, and the name Redis Community Edition. It comes before Redis 8, so it does not mention the AGPLv3 option or the name Redis Open Source.",
+            "covers": [
+              "Licences and forks",
+              "Redis product names"
+            ]
+          },
+          {
+            "id": "r1.0.link.redis-8-ga",
+            "title": "Redis 8 is now GA, loaded with new features and more than 30 performance improvements",
+            "url": "https://redis.io/blog/redis-8-ga/",
+            "source": "Redis blog",
+            "type": "article",
+            "date": "2025-05-01",
+            "visual": "diagram",
+            "about": "Announces Redis 8: the name change to Redis Open Source, AGPLv3 as an option, and the merge of Redis Stack modules into one server. It also lists the new data types and the new I/O threads with benchmark charts. It is a vendor post, so it gives the best numbers, and it does not compare Redis with forks.",
+            "covers": [
+              "Redis product names",
+              "Licences and forks",
+              "Data types overview",
+              "Event loop and I/O threads"
+            ]
+          },
+          {
+            "id": "r1.0.link.aws-redis-memcached",
+            "title": "Redis OSS vs. Memcached - Difference Between Caches - AWS",
+            "url": "https://aws.amazon.com/elasticache/redis-vs-memcached/",
+            "source": "AWS",
+            "type": "article",
+            "date": "no date on page (checked 2026-12-21)",
+            "visual": "",
+            "about": "Compares Redis and Memcached in a table: data types, threads, snapshots, replication, transactions, Pub/Sub and Lua. It also points to Valkey as a BSD option. It does not cover Redis I/O threads, AOF, benchmarks or Dragonfly, and the vendor sells both caches.",
+            "covers": [
+              "In-memory data structure server",
+              "Persistence in one line"
+            ]
+          },
+          {
+            "id": "r1.0.link.persistence-docs",
+            "title": "Redis persistence",
+            "url": "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "Describes RDB, AOF, no persistence and RDB with AOF, with the advantages and the risks of each. It states how much data each `appendfsync` setting can lose, and it covers backups. For this topic, read only the first screen. Phase 5 uses the rest. It does not cover replication.",
+            "covers": [
+              "Persistence in one line"
+            ]
+          },
+          {
+            "id": "r1.0.link.lf-valkey-launch",
+            "title": "Linux Foundation Launches Open Source Valkey Community",
+            "url": "https://www.linuxfoundation.org/press/linux-foundation-launches-open-source-valkey-community",
+            "source": "Linux Foundation",
+            "type": "article",
+            "date": "2024-03-28",
+            "visual": "",
+            "about": "The press release that started Valkey. It states that Valkey continues from Redis 7.2.4 under the BSD 3-clause licence, and it names the first company backers. It does not describe later Valkey releases or technical differences from Redis.",
+            "covers": [
+              "Licences and forks"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r1.0.link.latency-docs",
+            "title": "Diagnosing latency issues",
+            "url": "https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The section 'Single threaded nature of Redis' explains multiplexing and why one slow command delays all clients. Later sections cover fork time, swap, AOF and expiry as causes of latency. The text is old in places and does not mention I/O threads.",
+            "covers": [
+              "Event loop and I/O threads"
+            ]
+          },
+          {
+            "id": "r1.0.link.event-library",
+            "title": "Event library",
+            "url": "https://redis.io/docs/latest/operate/oss_and_stack/reference/internals/internals-rediseventlib/",
+            "source": "Redis docs (text by Salvatore Sanfilippo, about 2010)",
+            "type": "reference",
+            "date": "about 2010 (the page says so)",
+            "visual": "",
+            "about": "Explains why a network server needs an event library, then walks through the `ae.c` code: `epoll`, file events, time events and `serverCron`. The page warns that the code changed since then, and it does not cover threads.",
+            "covers": [
+              "Event loop and I/O threads"
+            ]
+          },
+          {
+            "id": "r1.0.link.redis-8-m03-io-threads",
+            "title": "Redis 8.0-M03 is out. Even more performance & new features.",
+            "url": "https://redis.io/blog/redis-8-0-m03-is-out-even-more-performance-new-features/",
+            "source": "Redis blog",
+            "type": "article",
+            "date": "2025-02-11",
+            "visual": "diagram",
+            "about": "Describes the new I/O thread design: the main thread gives each client to one I/O thread, which reads, parses and writes replies. It gives the measured gain of 37% to 112% with 8 threads, and it also covers the new replication design. It has no diagram of the threads, only result charts.",
+            "covers": [
+              "Event loop and I/O threads"
+            ]
+          },
+          {
+            "id": "r1.0.link.valkey-1m-rps",
+            "title": "Unlock 1 Million RPS: Experience Triple the Speed with Valkey",
+            "url": "https://valkey.io/blog/unlock-one-million-rps/",
+            "source": "Valkey blog",
+            "type": "article",
+            "date": "2024-08-05",
+            "visual": "diagram",
+            "about": "Explains the I/O thread design of Valkey 8.0 with a diagram. The main thread gives jobs to I/O threads and still runs all commands. It reports 360K to 1.19M requests per second on one test machine. It covers Valkey, not Redis, but the main idea is the same.",
+            "covers": [
+              "Event loop and I/O threads"
+            ]
+          }
+        ],
+        "more": [
+          {
+            "id": "r1.0.link.antirez-open-source-again",
+            "title": "Redis is open source again",
+            "url": "https://antirez.com/news/151",
+            "source": "antirez blog (Salvatore Sanfilippo)",
+            "type": "article",
+            "date": "2025-05-01",
+            "visual": "",
+            "about": "The creator of Redis explains why he supports the AGPLv3 option and why SSPL did not win acceptance. He also mentions vector sets. It is a personal view and gives no licence table.",
+            "covers": [
+              "Licences and forks"
+            ]
+          },
+          {
+            "id": "r1.0.link.valkey-history",
+            "title": "History of Valkey",
+            "url": "https://valkey.io/topics/history/",
+            "source": "Valkey docs",
+            "type": "docs",
+            "date": "no date on page (checked 2026-12-21)",
+            "visual": "",
+            "about": "The Valkey project tells its side of the fork. It covers the licence change, the BSD licence, the new name and the first release 7.2.5. It does not state the base version 7.2.4, and it does not compare features.",
+            "covers": [
+              "Licences and forks"
+            ]
+          },
+          {
+            "id": "r1.0.link.dragonfly-enterprise",
+            "title": "Introducing Dragonfly Enterprise",
+            "url": "https://www.dragonflydb.io/blog/introducing-dragonfly-enterprise",
+            "source": "Dragonfly blog",
+            "type": "article",
+            "date": "2026-11-04",
+            "visual": "",
+            "about": "Announces the new source-available licence of Dragonfly from version 2.1: free production use up to 100 vCPUs in total, and a commercial licence above that. Releases before 2.1 stay under BSL 1.1. It does not explain the Dragonfly architecture in detail.",
+            "covers": [
+              "Licences and forks"
+            ]
+          },
+          {
+            "id": "r1.0.link.keydb-repo",
+            "title": "Snapchat/KeyDB",
+            "url": "https://github.com/Snapchat/KeyDB",
+            "source": "GitHub",
+            "type": "repo",
+            "date": "last release v6.3.4 on 2023-10-30; last commit on main 2024-04-04 (checked 2026-12-21)",
+            "visual": "",
+            "about": "The KeyDB repository. The README describes a multi-threaded Redis fork with active replication and a BSD licence, and it names Snap as the maintainer. The latest release is v6.3.4 from October 2023. The latest commit on `main` is from April 2024.",
+            "covers": [
+              "Licences and forks"
+            ]
+          },
+          {
+            "id": "r1.0.link.redis-products",
+            "title": "Redis products",
+            "url": "https://redis.io/docs/latest/operate/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "Lists Redis Software, Redis Cloud, Redis for Kubernetes and Redis Open Source, with tables of features for each product. It shows which features only the paid products have. It does not explain licences or history.",
+            "covers": [
+              "Redis product names"
+            ]
+          }
+        ],
+        "notRecommended": [
+          {
+            "id": "r1.0.link.bytebytego-why-fast-post",
+            "title": "Why is Redis so fast?",
+            "url": "https://blog.bytebytego.com/p/why-is-redis-so-fast",
+            "source": "ByteByteGo newsletter",
+            "type": "article",
+            "date": "2022-03-01",
+            "visual": "diagram",
+            "about": "One diagram with three short points: RAM, I/O multiplexing with one thread, and efficient data structures. It has almost no text.",
+            "covers": [
+              "Event loop and I/O threads"
+            ],
+            "reason": "The video from the same author explains the same diagram with motion and more detail. This post adds nothing to it."
+          },
+          {
+            "id": "r1.0.link.redis-compare-open-source",
+            "title": "Redis Software vs. Redis Open Source, Community Edition & open source forks",
+            "url": "https://redis.io/compare/open-source/",
+            "source": "Redis Ltd.",
+            "type": "article",
+            "date": "2025-06-13, changed 2026-12-11",
+            "visual": "",
+            "about": "A marketing page that compares Redis Software, Redis Open Source and forks in a table of ticks. The FAQ at the end defines the product names.",
+            "covers": [
+              "Redis product names"
+            ],
+            "reason": "It is a sales page, and the ticks do not show in a text reader. It also gives Community Edition as 7.4 to 7.6, but the licence page gives 7.4 to 7.8. Use the licence page and the Redis 8 GA post."
+          }
+        ]
+      },
+      "blogs": [
+        {
+          "id": "r1.0.blog.uber-cachefront",
+          "title": "How Uber Serves Over 40 Million Reads Per Second from Online Storage Using an Integrated Cache",
+          "url": "https://www.uber.com/blog/how-uber-serves-over-40-million-reads-per-second-using-an-integrated-cache/",
+          "company": "Uber",
+          "source": "Uber Engineering Blog",
+          "date": "2024-02-15",
+          "problem": "Docstore, the distributed database of Uber on MySQL, served tens of millions of requests each second. One new use case needed much more read throughput. More storage nodes were slow to add and too expensive. Each team also ran its own Redis cache with its own invalidation logic.",
+          "change": "Uber built CacheFront, a Redis cache inside the stateless query layer of Docstore. Reads use cache-aside: the query layer reads Redis first and reads MySQL only on a miss. A consumer of the MySQL binlog (the change log) removes or updates stale rows in Redis. A Lua script stops an old value from replacing a newer value.",
+          "result": "CacheFront serves over 40 million requests per second across all Docstore instances. P75 latency dropped by 75%, and P99.9 latency dropped by over 67%. One of the largest initial use cases runs over 6 million requests per second. For it, Uber reports about 99.9% cache hits with about 3,000 Redis cores. Uber estimates that reads from the storage engine would need about 60,000 CPU cores. The post gives these numbers for CacheFront as a whole, not for each of its parts.",
+          "covers": [
+            "Use cases"
+          ]
+        }
+      ],
+      "choose": {
+        "when": [
+          {
+            "text": "You need sub-millisecond reads and writes for hot data that fits in RAM.",
+            "why": "Redis serves data from memory, so most commands finish in microseconds on the server. The network round trip is usually the largest part of the time."
+          },
+          {
+            "text": "Many app instances must share state, such as sessions, counters or rate limits.",
+            "why": "All instances see one copy of the data. Atomic commands, such as `INCR`, stop lost updates without locks in the app."
+          },
+          {
+            "text": "Your problem matches a Redis data type: ranking, queues, unique members, event streams or geo search.",
+            "why": "The server does the work in one command. The client does not read, change and write back a full value."
+          },
+          {
+            "text": "You want one server for cache, light messaging and vector search.",
+            "why": "Redis 8 includes JSON, the Query Engine and vector sets. Thus you run and monitor fewer different systems."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "The dataset is much larger than the RAM that you can pay for.",
+            "why": "Redis Open Source keeps all data in memory. RAM costs much more than disk for each gigabyte."
+          },
+          {
+            "text": "Each write must survive any crash, such as for payments or orders.",
+            "why": "Replication is asynchronous: the primary does not wait for replicas. With `appendfsync everysec`, a crash can lose about one second of writes. A relational database gives stronger guarantees."
+          },
+          {
+            "text": "You need joins, complex queries or ad hoc reports over many fields.",
+            "why": "Redis finds data by key. The Query Engine adds indexes, but a SQL database does joins and reports better."
+          },
+          {
+            "text": "One app instance with a small dataset needs a cache.",
+            "why": "An in-process cache has no network hop. A Redis server adds operations work and one more part that can fail."
+          },
+          {
+            "text": "Your company does not accept AGPLv3, RSALv2 or SSPLv1 for a product that ships or hosts a changed server.",
+            "why": "Valkey has the BSD licence and the same core commands as Redis 7.2. Thus Valkey can remove the licence problem."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "**Redis Open Source** (the subject of this course)",
+            "chooseWhen": "You want the newest features in one server: JSON, the Query Engine, vector sets and time series. You also get the official docs and clients of Redis Ltd.",
+            "avoidWhen": "Your legal policy blocks all three Redis licences, or the data does not fit in RAM."
+          },
+          {
+            "option": "**Memcached**",
+            "chooseWhen": "You need only a simple string cache, and many threads on one large machine help you.",
+            "avoidWhen": "You need rich data types, durable storage, replication or Pub/Sub. Memcached has none of these. Its warm restart keeps the cache only after a clean restart."
+          },
+          {
+            "option": "**Valkey**",
+            "chooseWhen": "You need a BSD-licensed server that matches Redis 7.2 and adds its own features. Many cloud providers offer it as a managed service.",
+            "avoidWhen": "You need features that exist only in Redis 8 and later, such as vector sets. The two projects now develop separately."
+          },
+          {
+            "option": "**Dragonfly**",
+            "chooseWhen": "One large machine must give high throughput, and you want many threads in one process with the Redis protocol.",
+            "avoidWhen": "Your production use goes above 100 vCPUs without a commercial licence, or you need an OSI open-source licence."
+          },
+          {
+            "option": "**KeyDB**",
+            "chooseWhen": "You already run KeyDB and need its multi-threading or active replication for now.",
+            "avoidWhen": "You start a new project. The last release is v6.3.4 from October 2023, and the main branch has no commits after April 2024."
+          },
+          {
+            "option": "**A database cache or an in-process cache**",
+            "chooseWhen": "You have one app instance, or each instance can rebuild its own small cache at low cost.",
+            "avoidWhen": "Many app instances must share state, such as sessions or rate limits. An in-process cache gives each process its own copy. All connections share the buffer cache of a database server, but every read still goes to the database."
+          }
+        ]
+      },
+      "concerns": [],
+      "questions": [
+        {
+          "id": "r1.0.q.in-memory-server",
+          "q": "What does 'in-memory data structure server' mean for Redis?",
+          "a": "- **In-memory:** Redis keeps the full dataset in RAM, so the server answers most commands in microseconds.\n- **Data structure:** each value has a type, such as a hash, a list or a sorted set, with its own commands.\n- **Server:** Redis is a separate process. Many clients connect to it over TCP and share the same data.\n\nThe data types are the main difference from a plain key-value cache. You change one field or one list item in the server. You do not read the full value, change it in the app and write it back."
+        },
+        {
+          "id": "r1.0.q.use-cases",
+          "q": "Name five common use cases for Redis and the data type behind each.",
+          "a": "- **Cache:** strings or hashes with a TTL.\n- **Session store:** a hash for each session, with a TTL.\n- **Counter or rate limiter:** a string with `INCR` and `EXPIRE`.\n- **Leaderboard:** a sorted set. The score sets the order, and `ZREVRANK` gives the zero-based position from the top.\n- **Job queue:** a list with `LPUSH` and `BRPOP`, or a stream with consumer groups.\n\nOther good answers are Pub/Sub for live messages and vector sets for similarity search."
+        },
+        {
+          "id": "r1.0.q.single-thread-fast",
+          "q": "Redis runs commands on one thread. How can it serve many thousands of clients at the same time?",
+          "a": "Redis uses an event loop with I/O multiplexing. One system call, such as `epoll`, tells the thread which sockets have data. The thread reads a command, runs it in memory and writes the reply, without waiting on any socket. Most commands take microseconds, so one thread can run hundreds of thousands of commands each second. One thread also removes locks, so each command is atomic.\n\nFrom Redis 6.0, optional I/O threads do network work for most clients. The main thread still runs the core commands."
+        },
+        {
+          "id": "r1.0.q.keys-production",
+          "q": "What goes wrong if you run `KEYS *` on a production Redis server with 50 million keys?",
+          "a": "`KEYS` walks the full keyspace in one command, so it can take seconds. The main thread runs only this command during that time. All other clients wait, so their requests time out. Health checks can fail, and Sentinel or a cluster can start a failover. Use `SCAN`, which returns a small batch of keys for each call, so other commands run between the calls."
+        },
+        {
+          "id": "r1.0.q.only-copy",
+          "q": "What goes wrong if a team keeps the only copy of its order data in Redis with the default settings?",
+          "a": "- The default persistence is RDB snapshots at intervals, so a crash can lose the writes since the last snapshot. These can be minutes of orders.\n- AOF is off by default. Even with AOF and `everysec`, a crash can lose about one second of writes.\n- Replication is asynchronous, so a failover can lose writes that did not reach the replica.\n- On 64-bit systems, the default `maxmemory` is 0 (no limit), so the operating system can kill Redis when RAM is full.\n\nKeep orders in a durable database. Use Redis as a cache or a fast secondary copy."
+        },
+        {
+          "id": "r1.0.q.licences",
+          "q": "Your company plans to sell a managed key-value service that uses Redis code. Which licence facts matter, and what are your options?",
+          "a": "Redis 7.2 and earlier use BSD 3-clause, so you can host them, but they get no new features. Redis 7.4 uses RSALv2 or SSPLv1. RSALv2 forbids a managed service or a product that gives the functions of Redis to third parties. SSPLv1 makes you publish the source of your full service. Redis 8 adds AGPLv3: you can host it, but you must offer the source of your changed server to its network users.\n\nOther options are a commercial licence from Redis Ltd. or Valkey, which keeps the BSD licence. Ask your legal team, because this answer is not legal advice."
+        },
+        {
+          "id": "r1.0.q.alternatives",
+          "q": "When would you choose Memcached, Valkey or Dragonfly instead of Redis?",
+          "a": "- **Memcached:** you need only a simple string cache, with no persistence or replication, and many threads help on a large machine.\n- **Valkey:** you need a BSD licence, or your cloud provider offers Valkey at a lower price. You also do not need features that exist only in Redis 8.\n- **Dragonfly:** one large machine must give very high throughput with many threads, and its source-available licence and 100 vCPU free limit fit your use.\n\nFor all three, test with your own commands and data. Published benchmarks usually come from vendors."
+        },
+        {
+          "id": "r1.0.q.io-threads",
+          "q": "What did I/O threads change in Redis 6.0 and Redis 8.0, and what did they not change?",
+          "a": "Redis 6.0 added optional threads that read and parse client requests and write replies. Redis 8.0 added a new design. The main thread gives each eligible client to one I/O thread, which then reads, parses and writes for that client. Redis measured 37% to 112% more throughput with 8 threads, which depends on the commands.\n\nThe main thread still runs the core commands, one at a time. Some Query Engine searches can use separate worker threads. Thus commands stay atomic, and one slow command still blocks all clients. I/O threads help only when socket work uses most of the main thread, on a machine with spare cores."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r1.0.pr.run-redis-8",
+          "task": "Start Redis 8 with `docker run -d --name r10 -p 127.0.0.1:6379:6379 redis:8`. Open `docker exec -it r10 redis-cli`. Run `PING` and `INFO server`.",
+          "check": "`PING` returns `PONG`, and the `redis_version` line starts with `8.`."
+        },
+        {
+          "id": "r1.0.pr.five-types",
+          "task": "Create one key of each type: string, hash, list, set and sorted set. Run `TYPE` on each key.",
+          "check": "`TYPE` returns `string`, `hash`, `list`, `set` and `zset` for the five keys."
+        },
+        {
+          "id": "r1.0.pr.block-the-loop",
+          "task": "Run `time redis-cli PING` once on your local test server. In terminal 1, run `EVAL \"for i=1,300000000 do end return 1\" 0`. During the script, run `time redis-cli PING` in terminal 2.",
+          "check": "The second `PING` waits until the script ends, and the first `PING` takes milliseconds. The delay depends on your machine. If you get `BUSY`, use a smaller count."
+        },
+        {
+          "id": "r1.0.pr.aof-restart",
+          "task": "Run `docker run -d --name r10aof redis:8 redis-server --appendonly yes`. Set a key. Restart the container. Read the key.",
+          "check": "`GET` returns the value after the restart, and `INFO persistence` shows `aof_enabled:1`."
+        },
+        {
+          "id": "r1.0.pr.licence-table",
+          "task": "Write a table with four rows: Redis 7.2, Redis 7.4, Redis 8, Valkey. Add the licence of each row.",
+          "check": "Your table matches the version table on the Redis licence page and the licence on the Valkey site."
+        }
+      ]
+    },
+    {
+      "id": "r1.1",
+      "title": "Install and tools",
+      "before": [
+        "r1.0"
+      ],
+      "plain": "Think of a new workshop: Docker gives you a ready workbench in one step, and the tools sit on it. `redis-cli` is the keyboard, Redis Insight is the window that shows your data, and `MONITOR` is a live camera on every command.",
+      "subtopics": [
+        {
+          "id": "r1.1.sub.install-options",
+          "label": "Install options",
+          "details": "Redis Open Source is the free Redis server. You can run it in a Docker container, from an OS package, from source, or as a cloud service.\n\n- **Docker:** the official image is `redis`. On 2026-12-21, the tags `latest`, `8` and `8.12` give Redis 8.12.2.\n- **Small image:** the tag `alpine` gives a smaller image.\n- **OS packages:** APT for Ubuntu and Debian, RPM for Rocky Linux and AlmaLinux, Snap, and Homebrew for macOS.\n\n- **Windows:** the redis.io pages name Docker Desktop with Linux containers, and a Memurai preview. They do not mention WSL.\n- **Build from source:** for work on the Redis code.\n\nFrom Redis 8, one distribution includes JSON, the Query Engine, time series and the probabilistic types. Thus you do not need the old `redis-stack` image for these features. On 2026-12-16, Redis replaced the package signing keys at packages.redis.io, so use the current APT or RPM page."
+        },
+        {
+          "id": "r1.1.sub.redis-cli-basics",
+          "label": "redis-cli basics",
+          "details": "`redis-cli` is the command-line client of Redis. Without arguments, it starts an interactive prompt, such as `127.0.0.1:6379>`.\n\n- Connect with `-h <host>` and `-p <port>`. The defaults are `127.0.0.1` and `6379`.\n- A URI also works: `-u redis://user:password@host:port/0`.\n- Authenticate with `--user <name>` and `-a <password>`. `REDISCLI_AUTH` or `--askpass` keeps the password out of the command line.\n\n- Use `-n <db>` for a database number and `--tls` for an encrypted connection.\n- Type `HELP <command>` or `HELP @<category>` for help. The TAB key completes command names.\n\n- `PING` replies `PONG`.\n- `INFO server` shows `redis_version` and `redis_mode`. Other `INFO` sections are `memory`, `clients`, `stats` and `keyspace`."
+        },
+        {
+          "id": "r1.1.sub.redis-cli-diagnostics",
+          "label": "redis-cli diagnostics",
+          "details": "`redis-cli` has special modes that help you find problems.\n\n- `--latency` sends `PING` in a loop and waits 10 milliseconds after each reply. Thus it sends up to about 100 `PING` commands each second.\n- It shows min, max and average time in milliseconds. `--latency-history` starts a new sample every 15 seconds.\n- `--stat` prints one line each second with keys, memory, clients and requests.\n\n- `--bigkeys` finds the keys with the most elements. `--memkeys` finds the keys that use the most memory. `--keystats` combines the two.\n- `--scan --pattern 'user:*'` lists key names. It uses `SCAN`, so it does not block the server as `KEYS *` does.\n\nOn a busy server, `-i 0.01` adds a short sleep and thus lowers the load. With `--scan`, the sleep comes after each `SCAN` call. With `--bigkeys`, `--memkeys` and `--keystats`, it comes after each 100 `SCAN` calls."
+        },
+        {
+          "id": "r1.1.sub.redis-insight",
+          "label": "Redis Insight",
+          "details": "Redis Insight is the free official GUI (graphical user interface) for Redis. Older pages and videos use the name RedisInsight, without a space.\n\n- It runs as a desktop app for Windows, macOS and Linux, or as the Docker image `redis/redisinsight` on port 5540.\n- **Browser** shows keys as a tree and lets you edit values. **Workbench** is a command editor with completion.\n\n- **Profiler** shows each command in real time, like `MONITOR`. **Slow Log** shows the slow commands.\n- **Database analysis** shows memory per key type for up to 10,000 keys.\n\nRedis also offers an extension for Visual Studio Code with similar features. Community users can use Redis Insight free of charge under the SSPLv1 license. Paying Redis customers get a commercial license."
+        },
+        {
+          "id": "r1.1.sub.monitor",
+          "label": "MONITOR",
+          "details": "`MONITOR` is a debug command that streams back every command that the server runs. Each line shows a timestamp, the database number, the client address and the command.\n\nIt has a high cost. In the Redis docs benchmark, one `MONITOR` client cut the throughput by more than 50%. More `MONITOR` clients cut it more.\n\n`MONITOR` does not show administrative commands, and it hides the password in `AUTH`. Other values, such as personal data, appear in clear text. Stop it with Ctrl-C in `redis-cli`, or with `QUIT` or `RESET`. In production, use `SLOWLOG` or short samples on a replica first."
+        },
+        {
+          "id": "r1.1.sub.config-basics",
+          "label": "Config basics",
+          "details": "`redis.conf` is the configuration file. Each line is a directive: a keyword and its arguments, such as `port 6379`.\n\n- Start the server with a file: `redis-server /path/redis.conf`.\n- Command-line options use the same keywords with `--`, such as `redis-server --port 6380`.\n- `CONFIG GET maxmemory` reads a value. `CONFIG GET *` lists the visible settings. Redis skips some hidden settings.\n\n- `CONFIG SET maxmemory 100mb` changes a value at once, without a restart.\n- `CONFIG SET` does not change the file. A restart loads the old value, unless you run `CONFIG REWRITE` or edit the file.\n- `CONFIG REWRITE` works only when Redis started with a config file path. Redis must also have write access to the directory of the file.\n\nRedis 8.10 and later use one file, `redis.conf`. Redis 8.0 to 8.8 also have `redis-full.conf` for the built-in components. The Docker container does not use your file unless you mount it."
+        },
+        {
+          "id": "r1.1.sub.security",
+          "label": "Security",
+          "details": "Redis expects trusted clients on a trusted network. On the first run, do these checks:\n\n- **Network:** keep the port private. In Docker, publish it as `-p 127.0.0.1:6379:6379`.\n- **Password:** the `default` user has no password at first. Set one with `requirepass` or an ACL rule.\n- **Protected mode:** this mode refuses remote clients when the default user has no password. The Docker image turns it off.\n\nThe Security concern below gives the terms and the best practices. Phase 5, topic R5.5, covers security in depth."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r1.1.link.install-overview",
+            "title": "Install Redis Open Source",
+            "url": "https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "One page with the quick commands for Docker, APT, RPM, Snap, Homebrew and Windows, and the list of tested platforms. It does not explain configuration or security. Its APT example still uses the old key URL `packages.redis.io/gpg`, so take the APT steps from the full APT page.",
+            "covers": [
+              "Install options"
+            ]
+          },
+          {
+            "id": "r1.1.link.docker-docs",
+            "title": "Run Redis Open Source on Docker",
+            "url": "https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/docker/",
+            "source": "Redis docs",
+            "type": "tutorial",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "Short steps: start the `redis` image, connect with `docker exec -it redis redis-cli`, mount your own `redis.conf`, and keep data in a volume. It does not warn that `-p 6379:6379` opens the port on all host interfaces. It does not cover passwords.",
+            "covers": [
+              "Install options",
+              "redis-cli basics"
+            ]
+          },
+          {
+            "id": "r1.1.link.insight-video",
+            "title": "Redis Insight Installation In 3 Minute | macOS & Docker | Connect Redis Insight to Docker Redis",
+            "url": "https://www.youtube.com/watch?v=_x2PMVaHzX8",
+            "source": "YouTube, Feel Code channel",
+            "type": "video",
+            "date": "2026-02-17",
+            "visual": "video",
+            "about": "A 3-minute video that installs Redis Insight on macOS and in Docker, and connects it to a Redis container. It shows the GUI with keys. It does not cover Workbench, Profiler or security. It is not an official Redis video.",
+            "covers": [
+              "Redis Insight"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r1.1.link.redis-cli-docs",
+            "title": "Redis CLI",
+            "url": "https://redis.io/docs/latest/develop/tools/cli/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The full guide to `redis-cli`: connection options, interactive mode, `HELP`, `--stat`, `--bigkeys`, `--memkeys`, `--keystats`, `--scan`, the latency modes, `MONITOR` mode and the complete option list. It has example output for each mode. It does not explain how to read the latency numbers in production.",
+            "covers": [
+              "redis-cli basics",
+              "redis-cli diagnostics",
+              "MONITOR"
+            ]
+          },
+          {
+            "id": "r1.1.link.info-command",
+            "title": "INFO",
+            "url": "https://redis.io/docs/latest/commands/info/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The reference for `INFO`: the sections such as `server`, `memory` and `keyspace`, and the meaning of each field, such as `redis_version`. It does not tell you which fields to alert on. Phase 5 covers that.",
+            "covers": [
+              "redis-cli basics"
+            ]
+          },
+          {
+            "id": "r1.1.link.insight-docs",
+            "title": "Redis Insight",
+            "url": "https://redis.io/docs/latest/develop/tools/insight/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "An overview of Redis Insight with screenshots of each tool: Browser, Profiler, CLI, Workbench, Database analysis, Streams, Search workspace, Bulk actions and Slow Log. It gives the log file paths and the license. It does not give install steps.",
+            "covers": [
+              "Redis Insight",
+              "MONITOR"
+            ]
+          },
+          {
+            "id": "r1.1.link.insight-docker",
+            "title": "Install on Docker",
+            "url": "https://redis.io/docs/latest/operate/redisinsight/install/install-on-docker/",
+            "source": "Redis docs",
+            "type": "tutorial",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "Two `docker run` commands for the `redis/redisinsight` image on port 5540, with and without a data volume. It does not explain how to reach a Redis container from the Redis Insight container.",
+            "covers": [
+              "Redis Insight"
+            ]
+          },
+          {
+            "id": "r1.1.link.monitor-command",
+            "title": "MONITOR",
+            "url": "https://redis.io/docs/latest/commands/monitor/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "What `MONITOR` shows, the commands that it does not log, a benchmark with and without `MONITOR`, and how to stop it. The benchmark uses one machine, and the page calls it unscientific. It does not compare `MONITOR` with `SLOWLOG`.",
+            "covers": [
+              "MONITOR"
+            ]
+          },
+          {
+            "id": "r1.1.link.config-docs",
+            "title": "Redis configuration",
+            "url": "https://redis.io/docs/latest/operate/oss_and_stack/management/config/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The format of `redis.conf`, links to the sample file of each version, command-line options, `CONFIG SET`, `CONFIG GET` and `CONFIG REWRITE`. It does not list the directives one by one. The sample file does that.",
+            "covers": [
+              "Config basics"
+            ]
+          },
+          {
+            "id": "r1.1.link.apt-install",
+            "title": "Install Redis Open Source on Linux",
+            "url": "https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/apt/",
+            "source": "Redis docs",
+            "type": "tutorial",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The APT steps for Ubuntu and Debian with the new signing key, how to pin a version, and how to remove the old revoked key. It does not cover RPM, macOS or security settings.",
+            "covers": [
+              "Install options"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r1.1.link.redis-conf-812",
+            "title": "redis.conf (Redis 8.12)",
+            "url": "https://raw.githubusercontent.com/redis/redis/8.12/redis.conf",
+            "source": "Redis GitHub repository",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The self-documented sample file, about 2,900 lines. Each directive has comments: `bind`, `protected-mode`, `port`, `requirepass`, the ACL settings and `rename-command`. It is long plain text. Read the NETWORK and SECURITY sections first.",
+            "covers": [
+              "Config basics",
+              "Security"
+            ]
+          },
+          {
+            "id": "r1.1.link.docker-hub-redis",
+            "title": "redis - Official Image",
+            "url": "https://hub.docker.com/_/redis",
+            "source": "Docker Hub",
+            "type": "docs",
+            "date": "2026-12-19",
+            "visual": "",
+            "about": "The supported tags (`8.12.2`, `latest`, `alpine` and older lines), the image variants, the security notes, the config file mount and persistence. It says that protected mode is off in the image. It does not teach Redis itself.",
+            "covers": [
+              "Install options",
+              "Security"
+            ]
+          },
+          {
+            "id": "r1.1.link.docker-port-publishing",
+            "title": "Port publishing and mapping",
+            "url": "https://docs.docker.com/engine/network/port-publishing/",
+            "source": "Docker docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "How `-p` publishes a container port. It explains that the default host address is all interfaces, and how to publish on `127.0.0.1` only. It does not mention Redis.",
+            "covers": [
+              "Security"
+            ]
+          }
+        ],
+        "more": [
+          {
+            "id": "r1.1.link.config-set",
+            "title": "CONFIG SET",
+            "url": "https://redis.io/docs/latest/commands/config-set/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The syntax of `CONFIG SET` with many pairs, its ACL categories `@admin` and `@dangerous`, and a persistence example. It does not list the protected directives that you cannot change at runtime.",
+            "covers": [
+              "Config basics"
+            ]
+          },
+          {
+            "id": "r1.1.link.incident-2026-12",
+            "title": "Security Incident: Update on Redis development systems and software releases",
+            "url": "https://redis.io/blog/security-incident-redis-development-systems-122026/",
+            "source": "Redis blog",
+            "type": "article",
+            "date": "2026-12-16",
+            "visual": "",
+            "about": "The Redis statement about the attack on its build systems in December 2026. On 2026-12-16, Redis announced new APT and RPM signing keys. On 2026-12-17, Redis confirmed that no software release or container image changed. It is news, not a tutorial.",
+            "covers": [
+              "Install options"
+            ]
+          }
+        ],
+        "notRecommended": [
+          {
+            "id": "r1.1.link.insight-macos-2022",
+            "title": "Lightning Demo: RedisInsight Set Up on macOS",
+            "url": "https://www.youtube.com/watch?v=KbX83AQAAQU",
+            "source": "YouTube, Redis channel",
+            "type": "video",
+            "date": "2022-09-08",
+            "visual": "video",
+            "about": "A 5-minute official demo that installs RedisInsight on macOS.",
+            "covers": [
+              "Redis Insight"
+            ],
+            "reason": "The video is from 2022. It shows the old name RedisInsight, an old interface and old redis.com links. Use the 2026 video and the current Redis Insight docs."
+          }
+        ]
+      },
+      "blogs": [],
+      "choose": {
+        "when": [
+          {
+            "text": "You study Redis on your own computer and want Redis 8 with one command.",
+            "why": "`docker run redis` gives the newest release on Windows, macOS and Linux with the same steps."
+          },
+          {
+            "text": "You use Windows.",
+            "why": "The redis.io pages name Docker as the main way to run Redis Open Source on Windows."
+          },
+          {
+            "text": "You want to compare versions or start again from zero.",
+            "why": "Each tag, such as `redis:7.4` or `redis:8.12.2`, runs in its own container. A new container starts with no data, unless you mount a volume."
+          },
+          {
+            "text": "You want Redis Insight next to the server.",
+            "why": "The `redis/redisinsight` image runs on the same Docker network, so you install nothing on the host."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "You run a long-lived server that the OS must start at boot and update with its other packages.",
+            "why": "The APT package starts Redis at boot, and the normal package tools update it."
+          },
+          {
+            "text": "Your computer cannot run Docker, for example because of company rules.",
+            "why": "A free cloud database or an OS package gives you Redis without a container engine."
+          },
+          {
+            "text": "You want to read, change or debug the Redis source code.",
+            "why": "A build from source gives you the binaries and the code of the same version."
+          },
+          {
+            "text": "You want to expose Redis to other hosts and you do not know Docker networking well.",
+            "why": "`-p 6379:6379` opens the port on all interfaces, and the image turns off protected mode."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "Docker (`redis` image)",
+            "chooseWhen": "You study, test or develop on one computer, on any OS.",
+            "avoidWhen": "You cannot run Docker, or you need a service that the OS manages."
+          },
+          {
+            "option": "OS package (APT, RPM, Snap, Homebrew)",
+            "chooseWhen": "You run a Linux or macOS server for a long time and want automatic start at boot.",
+            "avoidWhen": "You use Windows, or you want many versions side by side."
+          },
+          {
+            "option": "Build from source",
+            "chooseWhen": "You want to read or change the code, or you need special build flags.",
+            "avoidWhen": "You only want to learn the commands. A build takes time and needs a compiler."
+          },
+          {
+            "option": "Managed cloud service (Redis Cloud and other providers)",
+            "chooseWhen": "You want no server work, or your team runs Redis in production.",
+            "avoidWhen": "You want to study `redis.conf`, `MONITOR` or other admin commands. Some services limit these commands."
+          },
+          {
+            "option": "Memurai on Windows",
+            "chooseWhen": "You must run a native Windows service and cannot use Docker.",
+            "avoidWhen": "You want the current release. The redis.io page names only a preview of Redis 8.2 RC1."
+          }
+        ]
+      },
+      "concerns": [
+        {
+          "id": "r1.1.con.security",
+          "label": "Security",
+          "terms": [
+            {
+              "term": "protected mode",
+              "text": "A safety mode: when the default user has no password, Redis accepts only local connections."
+            },
+            {
+              "term": "bind",
+              "text": "The `redis.conf` directive that sets the network interfaces Redis listens on, such as `127.0.0.1`."
+            },
+            {
+              "term": "requirepass",
+              "text": "The directive that sets the password of the `default` user."
+            },
+            {
+              "term": "ACL",
+              "text": "Access Control List: named users, each with a password and a set of allowed commands and keys."
+            },
+            {
+              "term": "default user",
+              "text": "The user of each new connection. At first it has no password and can run all commands."
+            },
+            {
+              "term": "NOAUTH",
+              "text": "The error that Redis returns when a client sends a command before it authenticates."
+            },
+            {
+              "term": "TLS",
+              "text": "Transport Layer Security: it encrypts the traffic between client and server. Redis has it as an option."
+            },
+            {
+              "term": "rename-command",
+              "text": "A deprecated directive that renames or removes a command. ACL rules replace it."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r1.1.bp.publish-localhost",
+              "text": "In Docker, publish the port on localhost only: `-p 127.0.0.1:6379:6379`.",
+              "why": "Docker publishes a port on all host interfaces by default, and the Redis image turns off protected mode. Then any host can connect without a password.",
+              "whyNot": "When other hosts must connect, use a private network and a firewall, and also set a password or ACL users."
+            },
+            {
+              "id": "r1.1.bp.set-password",
+              "text": "Give the `default` user a strong password, or turn it off and use named ACL users. `ACL GENPASS` makes a strong password.",
+              "why": "Without a password, any client that reaches the port can read all data, run `FLUSHALL` or change the configuration.",
+              "whyNot": "No safe exception for a server that other hosts can reach. A local study container on `127.0.0.1` can stay without a password."
+            },
+            {
+              "id": "r1.1.bp.keep-protected-mode",
+              "text": "Outside Docker, start Redis with the sample `redis.conf`. It sets `protected-mode yes` and `bind 127.0.0.1 -::1`.",
+              "why": "Without a config file, Redis listens on all interfaces (`bind * -::*`). The sample file limits Redis to local connections until you set a password.",
+              "whyNot": "When remote clients must connect, change `bind` to the private interface and set a password. Do not turn off protected mode without a password."
+            },
+            {
+              "id": "r1.1.bp.no-password-argument",
+              "text": "Give the password to `redis-cli` with `REDISCLI_AUTH` or `--askpass`, not with `-a` on the command line.",
+              "why": "The shell history keeps the command line, and the Redis docs advise the environment variable for security.",
+              "whyNot": "On a local study container with a test password, `-a` is acceptable. `--no-auth-warning` hides the warning."
+            },
+            {
+              "id": "r1.1.bp.acl-not-rename",
+              "text": "Block dangerous commands, such as `CONFIG`, `FLUSHALL` and `MONITOR`, with ACL rules, not with `rename-command`.",
+              "why": "Redis marks `rename-command` as deprecated, and it applies to all users. ACL rules give each user only the commands that it needs.",
+              "whyNot": "Redis versions before 6 have no ACLs. There, `rename-command` is the only choice."
+            }
+          ],
+          "links": [
+            {
+              "id": "r1.1.link.security-docs",
+              "title": "Redis security",
+              "url": "https://redis.io/docs/latest/operate/oss_and_stack/management/security/",
+              "source": "Redis docs",
+              "type": "docs",
+              "date": "current docs (checked 2026-12-21)",
+              "visual": "",
+              "about": "The Redis security model: trusted clients, network security, protected mode, `requirepass` and ACLs, TLS, renamed commands and code security. It is an overview. It does not give a step-by-step hardening list or Docker advice.",
+              "covers": [
+                "Security"
+              ]
+            },
+            {
+              "id": "r1.1.link.acl-docs",
+              "title": "ACL",
+              "url": "https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/",
+              "source": "Redis docs",
+              "type": "docs",
+              "date": "current docs (checked 2026-12-21)",
+              "visual": "",
+              "about": "The `default` user, the ACL rules, `ACL SETUSER` examples, command categories, `ACL GENPASS` and ACL files. It is long. For the first run, read the first three sections. It does not cover TLS or network settings.",
+              "covers": [
+                "Security"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r1.1.q.docker-start",
+          "q": "How do you start Redis 8 in Docker and confirm the version?",
+          "a": "- Run `docker run -d --name redis -p 127.0.0.1:6379:6379 redis:8.12.2`.\n- Connect with `docker exec -it redis redis-cli`.\n- Run `INFO server` and read the field `redis_version`. It shows `8.12.2`.\n- `docker run` uses a local copy of the image when one exists. Add `--pull=always` to get the newest image for the tag.\n- A tag can move to a new build. For identical contents each time, pin the image digest, such as `redis@sha256:...`."
+        },
+        {
+          "id": "r1.1.q.cli-password",
+          "q": "Why do the Redis docs advise `REDISCLI_AUTH` and not `-a <password>`?",
+          "a": "With `-a`, the password is part of the command line. The shell history keeps it. `redis-cli` also prints a warning when you use `-a`. The variable `REDISCLI_AUTH` gives the password without the command line. The option `--askpass` asks for the password and masks it."
+        },
+        {
+          "id": "r1.1.q.bigkeys-safe",
+          "q": "Is `redis-cli --bigkeys` safe on a busy server? Compare it with `KEYS *`.",
+          "a": "`--bigkeys` uses `SCAN`, which reads the keyspace in small steps. Between the steps, Redis runs the commands of other clients. `KEYS *` reads all keys in one command and blocks all other clients until it ends. On a very busy server, add `-i 0.01`. With `--bigkeys`, this sleep comes after each 100 `SCAN` calls, so the scan takes longer and the load stays low. `--bigkeys` counts elements, so use `--memkeys` when you need bytes."
+        },
+        {
+          "id": "r1.1.q.config-lost",
+          "q": "You run `CONFIG SET maxmemory 100mb`. After a restart, the old value is back. Why, and how do you fix it?",
+          "a": "`CONFIG SET` changes only the running server. It does not write to `redis.conf`. At start, Redis reads the file again and gets the old value. To keep the change, run `CONFIG REWRITE` or edit the file. `CONFIG REWRITE` needs a server that started with a config file path, and a writable directory for that file.\n\nIn Docker, mount a writable config directory, and start Redis with the path to `redis.conf`. Read the image instructions on Docker Hub before you use `CONFIG REWRITE`."
+        },
+        {
+          "id": "r1.1.q.monitor-primary",
+          "q": "What goes wrong if you run `MONITOR` on a busy primary?",
+          "a": "- Redis must format and send each command to the `MONITOR` client. In the Redis docs benchmark, one `MONITOR` client cut throughput by more than 50%.\n- Each extra `MONITOR` client adds more cost.\n- `MONITOR` skips administrative commands. It hides the passwords in `AUTH` and in `HELLO ... AUTH`.\n- Other commands appear in clear text. Their values can show secrets and personal data.\n- Safer choices: `SLOWLOG GET`, `INFO commandstats`, or `MONITOR` for a few seconds on a replica or a test server."
+        },
+        {
+          "id": "r1.1.q.exposed-port",
+          "q": "What goes wrong if you expose port 6379 to the internet with no password?",
+          "a": "Automated scanners search the internet for open Redis ports. An attacker can then do these things:\n- read all data, or delete it with `FLUSHALL`\n- run `REPLICAOF` to copy data from the attacker's server, and thus replace your data\n\nRedis 8.12 blocks changes to `dir` and `dbfilename` by default, because `enable-protected-configs` is `no`. Older versions and changed settings do not have this block. In Docker the risk is high. `-p 6379:6379` listens on all interfaces, and the image turns off protected mode. Publish on `127.0.0.1`, and set a password or ACL users."
+        },
+        {
+          "id": "r1.1.q.protected-mode-remote",
+          "q": "A Redis server has protected mode set to `yes`, but a client on another host connects and runs commands. How can this happen?",
+          "a": "Protected mode blocks remote clients only when the `default` user has `nopass`, which means no password. Thus there are two cases:\n- Someone set a password for the `default` user. Then protected mode does not block remote connections. The client knows that password.\n- The `default` user still has no password, but the client authenticates as a named ACL user. Then the `default` user is not the only way in.\n\nProtected mode is only a safety net for a new server. `bind`, a firewall and strong passwords give the real protection."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r1.1.pr.docker-run",
+          "task": "Run Redis 8 in Docker, with the port published on `127.0.0.1` only. Then run `INFO server`.",
+          "check": "The output shows `redis_version:8.` and a minor version. `docker ps` shows `127.0.0.1:6379->6379/tcp`."
+        },
+        {
+          "id": "r1.1.pr.latency",
+          "task": "Run `redis-cli --latency` for 30 seconds. Then run `redis-cli --latency-history -i 5`.",
+          "check": "The first command shows min, max and average in milliseconds. The second prints a new line every 5 seconds."
+        },
+        {
+          "id": "r1.1.pr.monitor",
+          "task": "Start `redis-cli MONITOR` in one terminal. In a second terminal, run `SET a 1` and `GET a`.",
+          "check": "The first terminal shows each command with a timestamp and a client address. It keeps the case that you typed, such as `SET`."
+        },
+        {
+          "id": "r1.1.pr.password",
+          "task": "Run `CONFIG SET requirepass <strong password>`. Open a new `redis-cli` session and run `PING`.",
+          "check": "`PING` returns `(error) NOAUTH Authentication required.` With `REDISCLI_AUTH` set, `PING` returns `PONG`."
+        },
+        {
+          "id": "r1.1.pr.insight",
+          "task": "Create a user-defined network with `docker network create redis-net`. Run Redis as container `redis` on it. Run Redis Insight on it with `-p 127.0.0.1:5540:5540`. Open `http://localhost:5540` and add host `redis`, port 6379, and your password. Run `SET a 1` in `redis-cli`. Start the Profiler, then run `GET a`.",
+          "check": "The Browser shows the key `a` with the value `1`. The Profiler shows the `GET a` command."
+        }
+      ]
+    },
+    {
+      "id": "r1.2",
+      "title": "Keys and expiration",
+      "before": [
+        "r1.1"
+      ],
+      "plain": "A key is like the label on a storage box, and a TTL (time to live) is like a use-by date on that label. Redis finds each box by its label, and it throws the box away after the date.",
+      "subtopics": [
+        {
+          "id": "r1.2.sub.key-names",
+          "label": "Key names",
+          "details": "A **key** is the unique name of one value in a Redis database. Keys are binary-safe: any byte sequence is a valid key, also the empty string. By default, the maximum key size is 512 MB, but long keys use more memory and make each lookup slower. Redis has no namespaces, so teams use a colon convention such as `user:1000:followers` to group keys.\n\nKeep names short but readable. The docs show that `u1000flw` saves little memory but makes the name hard to read."
+        },
+        {
+          "id": "r1.2.sub.key-commands",
+          "label": "Key commands",
+          "details": "These commands work on keys of any data type:\n\n- `EXISTS` returns 1 if the key exists, and 0 if it does not.\n- `TYPE` returns the data type of the value, or `none`.\n- `DEL` deletes keys and frees their memory before it replies, which can block the server for a very big value.\n- `UNLINK` (Redis 4.0) deletes the key name at once. It frees a big value in another thread, and a small value at once.\n- `RENAME` gives a key a new name and overwrites an existing target with an implicit `DEL`.\n\nIn Redis Cluster, `RENAME` needs both names in the same hash slot. Phase 5 explains hash slots."
+        },
+        {
+          "id": "r1.2.sub.set-ttl",
+          "label": "Setting a TTL",
+          "details": "A **TTL** (time to live) is the time that remains before Redis deletes a key. The docs call a key with a TTL *volatile*.\n\n- `EXPIRE key seconds` and `PEXPIRE key milliseconds` set a TTL relative to now.\n- `EXPIREAT` and `PEXPIREAT` set an absolute Unix time.\n- `SET key value EX 60` writes the value and the TTL in one atomic command, so no other command can run between them. `PX`, `EXAT` (Redis 6.2) and `PXAT` (Redis 6.2) also work.\n\nFrom Redis 7.0, `EXPIRE` accepts four options. `NX` sets the TTL only if none exists, and `XX` only if one exists. `GT` sets it only if longer, and `LT` only if shorter. For `GT` and `LT`, a key with no TTL counts as an infinite TTL. `PERSIST` clears the TTL and makes the key permanent.\n\n`EXPIRE` with a zero or negative TTL, or `EXPIREAT` with a time in the past, deletes the key at once. `SET` rejects a zero or negative `EX` or `PX` with an error."
+        },
+        {
+          "id": "r1.2.sub.read-ttl",
+          "label": "Reading a TTL",
+          "details": "`TTL` returns the remaining time in seconds, and `PTTL` returns it in milliseconds. Both return `-1` when the key exists but has no TTL. Both return `-2` when the key does not exist. Before Redis 2.8, both cases returned `-1`. `EXPIRETIME` and `PEXPIRETIME` (Redis 7.0) return the absolute Unix time of the expiry."
+        },
+        {
+          "id": "r1.2.sub.ttl-changes",
+          "label": "What clears or keeps a TTL",
+          "details": "Commands that delete or overwrite the whole value clear the TTL: `DEL`, `SET`, `GETSET` and the `*STORE` commands. Commands that change the value in place keep the TTL: `INCR`, `LPUSH`, `HSET` and similar commands. `SET ... KEEPTTL` (Redis 6.0) overwrites the value but keeps the TTL. `RENAME` moves the TTL to the new name. If `RENAME` overwrites a key, the result gets all properties of the source key, also its TTL or no TTL."
+        },
+        {
+          "id": "r1.2.sub.expiry-internals",
+          "label": "How expiry works",
+          "details": "Redis deletes expired keys in two ways. **Lazy expiry**: when a command touches a key, Redis checks the TTL and deletes the key if the TTL is in the past. **Active expiry**: a background cycle on the primary takes samples of keys that have a TTL and deletes the expired ones. Thus an expired key can stay in memory for a short time, but a client never reads it. Redis stores each expiry as an absolute Unix time, so time also passes while the server does not run.\n\nWhen a key expires, the primary sends a `DEL` to replicas, which are copies of the primary. If AOF is on, the primary also writes the `DEL` into the AOF file, the append-only log of write commands. With `lazyfree-lazy-expire yes`, it sends `UNLINK` in place of `DEL`. Replicas do not delete expired keys themselves. They wait for this `DEL`, but they already reply as if the key is missing. The explainer shows the sample size and the time limits from the source.\n\nA writable replica has a separate job for keys that clients wrote on it directly. AOF is off by default."
+        },
+        {
+          "id": "r1.2.sub.scan-keys",
+          "label": "SCAN compared with KEYS",
+          "details": "`KEYS pattern` returns all matching keys in one call. Its work grows with the number of keys in the key space (all keys of the database), and it blocks the server until it ends. Use it only for debugging.\n\n`SCAN cursor` returns a small batch of keys and a new cursor (a position marker). Start with cursor `0`, and stop when the reply cursor is `0` again.\n\n- `MATCH` filters names with a glob pattern. `TYPE` (Redis 6.0) filters by data type.\n- `COUNT` (default 10) is only a hint for the work in one call.\n- A call can return no keys before the end, and a key can come back more than once.\n- A full scan returns every key that existed for the whole scan. Keys that you add or delete during the scan can appear or not."
+        },
+        {
+          "id": "r1.2.sub.hash-field-ttl",
+          "label": "Hash-field TTL",
+          "details": "From Redis 7.4, `HEXPIRE` sets a TTL on single fields of a hash, not on the whole key. `HTTL` reads the field TTL, and `HPERSIST` clears it. `HEXPIRE` returns one code for each field: `-2` no such field, `0` condition not met, `1` TTL set, `2` field deleted at once. `HSET` and `HDEL` clear a field TTL. Phase 2 covers hashes in detail."
+        },
+        {
+          "id": "r1.2.sub.data-modelling",
+          "label": "Data modelling",
+          "details": "Data modelling is the choice of key names, data types and TTLs for your data. In this topic, it means a naming schema, a TTL on each cache key, and no big or hot keys. The concern below gives the terms and the best practices. Later phases go deeper: data types in Phase 2, caching patterns in Phase 4, and memory and Cluster in Phase 5."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r1.2.link.keyspace-docs",
+            "title": "Keys and values",
+            "url": "https://redis.io/docs/latest/develop/using-commands/keyspace/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The main page for this topic. It covers key name rules, the colon convention, the key commands and logical databases. It also covers the expiry commands, the two ways Redis expires keys, and `SCAN` compared with `KEYS`. It has no diagrams, and it gives no numbers for the active expiry cycle.",
+            "covers": [
+              "Key names",
+              "Key commands",
+              "Setting a TTL",
+              "Reading a TTL",
+              "What clears or keeps a TTL",
+              "How expiry works",
+              "SCAN compared with KEYS"
+            ]
+          },
+          {
+            "id": "r1.2.link.expire-cmd",
+            "title": "EXPIRE",
+            "url": "https://redis.io/docs/latest/commands/expire/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The command reference for `EXPIRE` with the `NX`, `XX`, `GT` and `LT` options. Its appendix explains which commands clear or keep a TTL, and expiry accuracy. It also explains lazy and active expiry, and the `DEL` that goes to replicas and the AOF file. It does not give the sample size or the time limits of the active cycle.",
+            "covers": [
+              "Setting a TTL",
+              "What clears or keeps a TTL",
+              "How expiry works"
+            ]
+          },
+          {
+            "id": "r1.2.link.ttl-cmd",
+            "title": "TTL",
+            "url": "https://redis.io/docs/latest/commands/ttl/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "A short reference page for `TTL`. It explains the return values `-1` and `-2` and the change in Redis 2.8, with examples in many client libraries. It does not cover `EXPIRETIME` or how expiry works.",
+            "covers": [
+              "Reading a TTL"
+            ]
+          },
+          {
+            "id": "r1.2.link.ttl-video",
+            "title": "Redis Expiring Keys (TTL) Explained | Real-Production Use Cases + CLI & Java (Ep 05)",
+            "url": "https://www.youtube.com/watch?v=-kQgr4KDhOs",
+            "source": "LevelUp With Suhail (YouTube)",
+            "type": "video",
+            "date": "2026-01-30",
+            "visual": "video",
+            "about": "A 29-minute beginner video. Its chapters show `SET` with an expiry, `EXPIRE`, the TTL commands in `redis-cli`, a Java example, and use cases such as sessions and seat holds. The course author checked the description and the chapter list, but not the full video. Do not expect internals such as the active expiry cycle.",
+            "covers": [
+              "Setting a TTL",
+              "Reading a TTL"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r1.2.link.set-cmd",
+            "title": "SET",
+            "url": "https://redis.io/docs/latest/commands/set/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The reference for `SET` with all its options: `EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`, `NX`, `XX`, `GET` and the Redis 8.4 compare options. It states that a successful `SET` clears the old TTL. It does not explain how expiry works.",
+            "covers": [
+              "Setting a TTL",
+              "What clears or keeps a TTL"
+            ]
+          },
+          {
+            "id": "r1.2.link.scan-cmd",
+            "title": "SCAN",
+            "url": "https://redis.io/docs/latest/commands/scan/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The full description of the cursor iteration: the guarantees of a full scan, duplicate keys, empty batches, `COUNT`, `MATCH`, `TYPE`, and when a scan ends. It also covers `SSCAN`, `HSCAN` and `ZSCAN`. It has no diagram of how the cursor moves through the hash table.",
+            "covers": [
+              "SCAN compared with KEYS"
+            ]
+          },
+          {
+            "id": "r1.2.link.keys-cmd",
+            "title": "KEYS",
+            "url": "https://redis.io/docs/latest/commands/keys/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The reference for `KEYS` with its production warning, the glob patterns, and a speed figure: 1 million keys in 40 ms on an entry-level laptop. It explains the single-slot shortcut in Redis Cluster. It does not show a measured outage.",
+            "covers": [
+              "SCAN compared with KEYS"
+            ]
+          },
+          {
+            "id": "r1.2.link.unlink-cmd",
+            "title": "UNLINK",
+            "url": "https://redis.io/docs/latest/commands/unlink/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "A short page that compares `UNLINK` with `DEL`. The page says that `UNLINK` deletes the key name at once and frees the memory in a different thread. The source does this only for values with more than 64 allocations; it frees small values at once. The page does not mention the `lazyfree-lazy-user-del` setting that makes `DEL` act like `UNLINK`.",
+            "covers": [
+              "Key commands"
+            ]
+          },
+          {
+            "id": "r1.2.link.rename-cmd",
+            "title": "RENAME",
+            "url": "https://redis.io/docs/latest/commands/rename/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The reference for `RENAME`. It explains the implicit `DEL` of an existing target key, the latency risk for a big target value, and the same-slot rule in Redis Cluster. It does not mention the TTL; the `EXPIRE` page covers that part.",
+            "covers": [
+              "Key commands"
+            ]
+          },
+          {
+            "id": "r1.2.link.hexpire-cmd",
+            "title": "HEXPIRE",
+            "url": "https://redis.io/docs/latest/commands/hexpire/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The reference for hash-field TTLs (Redis 7.4). It covers the `FIELDS` syntax, `NX`, `XX`, `GT` and `LT`, the return code for each field, and which commands clear a field TTL. It does not explain how Redis deletes expired fields in the background.",
+            "covers": [
+              "Hash-field TTL"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r1.2.link.expire-c",
+            "title": "redis/src/expire.c (8.12.2)",
+            "url": "https://github.com/redis/redis/blob/8.12.2/src/expire.c",
+            "source": "Redis source on GitHub",
+            "type": "repo",
+            "date": "2026-12-08",
+            "visual": "",
+            "about": "The source of the active expiry cycle in Redis 8.12.2. Read the comment above `activeExpireCycle` and the constants. They set a target of 20 keys in each sample and a 1000 µs budget for the fast cycle. They also set 25% CPU for the slow cycle and 10% acceptable expired keys. It is C code; the explainer of this topic gives the same flow as a diagram. Lazy expiry is in `db.c`, not here.",
+            "covers": [
+              "How expiry works"
+            ]
+          },
+          {
+            "id": "r1.2.link.redis-conf",
+            "title": "redis.conf (8.12.2)",
+            "url": "https://github.com/redis/redis/blob/8.12.2/redis.conf",
+            "source": "Redis source on GitHub",
+            "type": "reference",
+            "date": "2026-12-08",
+            "visual": "",
+            "about": "The example configuration file. Search for `active-expire-effort` (1 to 10, default 1), `lazyfree-lazy-expire`, `lazyfree-lazy-user-del` and `hz`. The comments explain the trade-off between memory, CPU and latency. One comment says 25% of memory where the source says 25% of CPU time.",
+            "covers": [
+              "How expiry works",
+              "Key commands"
+            ]
+          },
+          {
+            "id": "r1.2.link.info-cmd",
+            "title": "INFO",
+            "url": "https://redis.io/docs/latest/commands/info/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "The list of all `INFO` fields. For this topic, read `expired_keys`, `expired_stale_perc`, `expired_time_cap_reached_count`, `expire_cycle_cpu_milliseconds` and the `keyspace` line with `expires` and `avg_ttl`. The page gives one line for each field, and it does not say which values are normal.",
+            "covers": [
+              "How expiry works"
+            ]
+          }
+        ],
+        "more": [],
+        "notRecommended": [
+          {
+            "id": "r1.2.link.matcha-redis5",
+            "title": "Shortcomings of the Redis 5 Expiration Algorithm",
+            "url": "https://matcha.garden/blog/redis-expiration",
+            "source": "MATCHA GARDEN (personal blog)",
+            "type": "article",
+            "date": "2024-08-30",
+            "visual": "",
+            "about": "A walk through the Redis 5 `activeExpireCycle` code, after an hourly `EXPIRE` on millions of keys caused latency spikes.",
+            "covers": [
+              "How expiry works"
+            ],
+            "reason": "It describes the Redis 5 code, and it says that newer Redis uses a radix tree sorted by TTL. The Redis 8.12.2 source does not do this for keys. It also gives no measured result."
+          },
+          {
+            "id": "r1.2.link.tanwar-expiry",
+            "title": "How redis expires keys? A dive into how TTL works internally in Redis",
+            "url": "https://www.pankajtanwar.in/blog/how-redis-expires-keys-a-deep-dive-into-how-ttl-works-internally-in-redis",
+            "source": "Pankaj Tanwar (personal blog)",
+            "type": "article",
+            "date": "2022-06-12",
+            "visual": "",
+            "about": "A short text about lazy and active expiry, with the older numbers: 20 random keys, 10 times each second, and a 25% rule.",
+            "covers": [
+              "How expiry works"
+            ],
+            "reason": "Outdated. The 25% rule and the random sample are not the current algorithm, and the radix-tree claim for Redis 6 does not match the source. Use the explainer and `expire.c`."
+          },
+          {
+            "id": "r1.2.link.oneuptime-expiry",
+            "title": "How Redis Key Expiration Algorithm Works (Lazy + Active)",
+            "url": "https://oneuptime.com/blog/post/2026-03-31-redis-how-redis-key-expiration-algorithm-works-lazy-active/view",
+            "source": "OneUptime blog",
+            "type": "article",
+            "date": "2026-03-31",
+            "visual": "",
+            "about": "A recent text with pseudocode for lazy and active expiry.",
+            "covers": [
+              "How expiry works"
+            ],
+            "reason": "It repeats the old 20 random keys and 25% rule, and it has no time limit, no fast cycle and no `active-expire-effort`. These points do not match the current source."
+          },
+          {
+            "id": "r1.2.link.bhayani-expire",
+            "title": "Implementing DEL, EXPIRE, and Auto-Cleanup in Redis Internals",
+            "url": "https://arpitbhayani.me/videos/implementing-del-expire-auto-cleanup-redis-internals/",
+            "source": "Arpit Bhayani",
+            "type": "video",
+            "date": "2026-05-02",
+            "visual": "video",
+            "about": "A video and a text that build `DEL`, `EXPIRE` and lazy expiry in a Go clone of Redis.",
+            "covers": [
+              "How expiry works"
+            ],
+            "reason": "The text stops in the middle of the active expiry part, and the code is a Go clone, not Redis. The course author could not check the video content."
+          },
+          {
+            "id": "r1.2.link.redis-faq-expiry",
+            "title": "What Are the Impacts of the Redis Expiration Algorithm?",
+            "url": "https://redis.io/faq/doc/1fqjridk8w/what-are-the-impacts-of-the-redis-expiration-algorithm",
+            "source": "Redis FAQ",
+            "type": "article",
+            "date": "current docs (checked 2026-12-21)",
+            "visual": "",
+            "about": "A Redis FAQ page about the expiry algorithm.",
+            "covers": [
+              "How expiry works"
+            ],
+            "reason": "The page returned HTTP 502 on 2026-12-21. A search summary of it describes a radix-tree hint that the course author could not confirm."
+          }
+        ]
+      },
+      "blogs": [
+        {
+          "id": "r1.2.blog.twitter-key-expiration",
+          "title": "Improving key expiration in Redis",
+          "url": "https://web.archive.org/web/20240215082322/https://blog.twitter.com/engineering/en_us/topics/infrastructure/2019/improving-key-expiration-in-redis",
+          "company": "Twitter",
+          "source": "Twitter Engineering blog (Internet Archive copy)",
+          "date": "2019-04-12",
+          "problem": "Twitter upgraded its cache clusters from Redis 2.4 to 3.2. After the upgrade, memory use grew above plan, and evictions and latency increased. A full scan of all keys made memory use drop, because the scan triggered lazy expiry. Tests showed that about 25% of memory held keys that had already expired.",
+          "change": "The team first tested larger samples in the active expiry cycle: 200, 300 and 500 keys. Memory use dropped, but the 99.9th percentile latency rose with the sample size. The final change made the sample size a startup option in their Redis build. They chose one value that balanced latency and memory use.",
+          "result": "In some clusters, memory use dropped by up to 25% (percent of memory use) after the change to a configurable sample size. The closing line also mentions a 25% reduction in cluster size, but the post does not define this number. The post shows the latency graphs for the larger test samples, but it gives no single latency number for the final value.",
+          "covers": [
+            "How expiry works"
+          ]
+        }
+      ],
+      "choose": null,
+      "concerns": [
+        {
+          "id": "r1.2.con.data-modelling",
+          "label": "Data modelling",
+          "terms": [
+            {
+              "term": "key name",
+              "text": "The unique name of one value. Each command uses it to find the value."
+            },
+            {
+              "term": "namespace",
+              "text": "A shared prefix such as `user:` that groups keys. Redis does not enforce it; it is only a naming convention."
+            },
+            {
+              "term": "TTL",
+              "text": "Time to live: the time that remains before Redis deletes a key."
+            },
+            {
+              "term": "big collection",
+              "text": "One key that holds a very large hash, list, set or sorted set. Commands on it can block the server."
+            },
+            {
+              "term": "hot key",
+              "text": "One key that gets a very large share of all requests. In a cluster, one node must serve all of them."
+            },
+            {
+              "term": "key space",
+              "text": "All keys of one Redis database. `KEYS` and `SCAN` walk through it."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r1.2.bp.naming-schema",
+              "text": "Use one naming schema for all keys, such as `object-type:id:field`, with short but readable parts.",
+              "why": "A schema prevents name collisions between teams. It also lets `SCAN 0 MATCH user:*`, repeated until the cursor is 0, and ACL key patterns select one group of keys.",
+              "whyNot": "Each byte of a long prefix uses memory in every key. With millions of keys, a long application prefix can cost real memory, so keep prefixes short."
+            },
+            {
+              "id": "r1.2.bp.ttl-on-cache",
+              "text": "Give every cache key a TTL, and set it in the same command as the value, with `SET ... EX`.",
+              "why": "Without a TTL, cache keys stay forever. With the default `noeviction` policy, Redis then refuses writes when it reaches `maxmemory`. One command also prevents a key without a TTL if the client fails between two commands.",
+              "whyNot": "Do not put a TTL on primary data that you cannot rebuild, such as orders or account balances. Redis deletes the key when the TTL ends."
+            },
+            {
+              "id": "r1.2.bp.ttl-jitter",
+              "text": "Add a random part to the TTL of keys that you write at the same time, for example 3600 plus 0 to 300 seconds.",
+              "why": "Keys with the same expiry time expire together. The active cycle then works at its time limit, and the cache gets many misses at the same moment.",
+              "whyNot": "When the exact time matters, such as a session that must end at a fixed time or a lock, use the exact TTL."
+            },
+            {
+              "id": "r1.2.bp.scan-not-keys",
+              "text": "Never use `KEYS` in application code. Use `SCAN`, or keep your own index of key names in a set.",
+              "why": "`KEYS` blocks the server for the whole key space. `SCAN` does a small amount of work in each call, so other clients still get replies.",
+              "whyNot": "No safe exception in production. On a small local test server, `KEYS` is acceptable for debugging."
+            },
+            {
+              "id": "r1.2.bp.unlink-big",
+              "text": "Delete big collections with `UNLINK`, not with `DEL`.",
+              "why": "`DEL` frees all the memory before it replies, so a very big value blocks the server. `UNLINK` frees a big value in another thread.",
+              "whyNot": "For small values, there is no gain, because `UNLINK` frees them on the main thread like `DEL`. For a big value, `UNLINK` replies before the memory is free, so `INFO memory` shows the drop later."
+            }
+          ],
+          "links": [
+            {
+              "id": "r1.2.link.anti-patterns",
+              "title": "Redis Anti-Patterns Every Developer Should Avoid",
+              "url": "https://redis.io/tutorials/redis-anti-patterns-every-developer-should-avoid/",
+              "source": "Redis tutorials (Ajeet Raina)",
+              "type": "tutorial",
+              "date": "2026-02-25",
+              "visual": "",
+              "about": "A list of 11 anti-patterns with severity. For this topic, read cache keys without a TTL, hot keys, the `KEYS` command, and JSON in strings. It also covers sharding, proxies and persistence, which later phases explain. It gives no measured results.",
+              "covers": [
+                "Data modelling",
+                "SCAN compared with KEYS"
+              ]
+            },
+            {
+              "id": "r1.2.link.worst-practices",
+              "title": "7 Redis Worst Practices",
+              "url": "https://redis.io/blog/7-redis-worst-practices/",
+              "source": "Redis blog",
+              "type": "article",
+              "date": "2020-03-23",
+              "visual": "",
+              "about": "A short, readable list. The parts on `KEYS`, numbered databases, unbounded `HGETALL` and `LRANGE` replies, and hot keys apply to this topic. It is from 2020, so some product names in it are old. It does not cover TTLs.",
+              "covers": [
+                "Data modelling",
+                "SCAN compared with KEYS"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r1.2.q.ttl-codes",
+          "q": "A `TTL` call returns `-1` for one key and `-2` for another key. What does each value mean?",
+          "a": "`-1` means that the key exists but has no TTL. The key stays until a command deletes it, or until eviction (deletion of keys when memory is full) takes it. `-2` means that the key does not exist. It also means that the key expired, because Redis treats an expired key as missing. Before Redis 2.8, `TTL` returned `-1` in both cases. `PTTL` uses the same codes, but it gives the time in milliseconds."
+        },
+        {
+          "id": "r1.2.q.key-names",
+          "q": "How do you name keys in Redis, and why does the length of a key name matter?",
+          "a": "Redis has no namespaces, so use a schema with colons, such as `user:1000:followers`. The schema prevents name collisions. `SCAN 0 MATCH user:*`, repeated until the cursor is `0`, then finds one group. By default, a key can be up to 512 MB, but long keys use more memory and make each lookup slower. Very short names such as `u1000flw` save little memory and make the data hard to read. If a natural key is very long, store a hash of it, such as SHA1, as the key name."
+        },
+        {
+          "id": "r1.2.q.ttl-lost",
+          "q": "What goes wrong if your code refreshes a cached value with a plain `SET`?",
+          "a": "A plain `SET` overwrites the key and clears its TTL, so the key then stays forever. Over time, the cache fills with keys that never expire. With the default `noeviction` policy, Redis refuses writes at `maxmemory`; with no limit, the OS can kill it. Pass `EX` or `PX` with each `SET`, or pass `KEEPTTL` to keep an existing TTL. `KEEPTTL` cannot bring back a TTL that an earlier `SET` cleared. Commands that change the value in place, such as `INCR` or `HSET`, keep the TTL."
+        },
+        {
+          "id": "r1.2.q.keys-prod",
+          "q": "What goes wrong if you run `KEYS *` on a production server?",
+          "a": "Redis runs commands one at a time on its main thread. `KEYS` walks the whole key space in one command, so no other client gets a reply until it ends. The docs say that an entry-level laptop scans 1 million keys in 40 ms. Thus a server with 100 million keys can stop for seconds, and clients time out. The reply can also be very large. Use `SCAN` with `MATCH`, or keep your own index of key names in a set."
+        },
+        {
+          "id": "r1.2.q.scan-surprises",
+          "q": "A job uses `SCAN 0 MATCH session:*` to delete old session keys. Which cases must the code handle?",
+          "a": "- The job must continue until the reply cursor is `0`, also after a batch with no keys.\n- `MATCH` filters after Redis reads a batch, so many batches can be empty.\n- `SCAN` can return the same key more than once, so the delete must be safe to repeat.\n- Keys that clients add during the scan can appear or not.\n- `COUNT` is only a hint, so batch sizes change.\n- `MATCH` selects by name, not by age, so check the age of each key, for example with `OBJECT IDLETIME` or a timestamp in the value.\n- Skip empty batches, because `UNLINK` needs at least one key. In Redis Cluster, delete each key with its own `UNLINK`."
+        },
+        {
+          "id": "r1.2.q.expiry-internals",
+          "q": "How does Redis delete expired keys, and how do replicas handle expiry?",
+          "a": "Lazy expiry checks the TTL when a command touches a key, and it deletes the key if the TTL is in the past. Active expiry is a background cycle on the primary that takes samples of about 20 keys with a TTL from each database. It deletes the expired ones, and it repeats while more than 10% of the sample had expired. The cycle runs on the main thread and checks a time limit every 16 loops, so it can delay commands. For each expired key, the primary sends a `DEL` to replicas, and to the AOF file if AOF is on. Replicas do not delete expired keys themselves, but they reply as if those keys are missing."
+        },
+        {
+          "id": "r1.2.q.same-expiry",
+          "q": "What goes wrong if one million keys get the same TTL at the same moment?",
+          "a": "Lazy expiry deletes only the keys that clients read. The active cycle then finds many expired keys in each sample, so it repeats until it reaches its time limit. At the default effort, the slow cycle can use 25% of each timer period, so client latency goes up. Expired keys also stay in memory longer, and this can start eviction. For a cache, many misses at the same time also send a load spike to the database. Add a random part to each TTL to spread the expiry."
+        },
+        {
+          "id": "r1.2.q.del-unlink",
+          "q": "When do you use `UNLINK` and not `DEL`?",
+          "a": "`DEL` frees the memory of the value before it replies. For a hash or a set with millions of elements, this blocks the server for a measurable time. `UNLINK` deletes the key name at once and frees a big value in another thread. Use `UNLINK` for big collections, or for deletes of unknown size. The setting `lazyfree-lazy-user-del yes` makes `DEL` act like `UNLINK`. For small values, `UNLINK` frees the memory on the main thread, like `DEL`."
+        }
+      ],
+      "explainers": [
+        {
+          "id": "r1.2.exp.key-expiry",
+          "title": "How Redis expires keys",
+          "path": "explainers/key-expiry.html",
+          "about": "A step-by-step diagram of lazy expiry and of the active expiry cycle, based on the `EXPIRE` docs and the Redis 8.12.2 source. It gives the sample size, the time limits, the `active-expire-effort` formulas and the `INFO` fields to watch. It does not cover hash-field expiry or keyspace notifications.",
+          "covers": [
+            "How expiry works"
+          ]
+        }
+      ],
+      "practice": [
+        {
+          "id": "r1.2.pr.ttl-overwrite",
+          "task": "Run `SET demo 1 EX 100`, then `SET demo 2`, then `TTL demo`. Repeat with `SET demo 2 KEEPTTL` in the middle.",
+          "check": "After the plain `SET`, `TTL demo` returns `-1`. With `KEEPTTL`, `TTL demo` returns a number from 1 to 100, not `-1`."
+        },
+        {
+          "id": "r1.2.pr.ttl-codes",
+          "task": "Call `TTL` on a missing key, on a key without a TTL, and on a key after `EXPIRE key 30 NX`.",
+          "check": "The replies are `-2`, `-1` and a number from 0 to 30. A second `EXPIRE key 60 NX` returns `0`, and the TTL does not grow above 30."
+        },
+        {
+          "id": "r1.2.pr.scan-count",
+          "task": "Create 100000 keys with `EVAL \"for i=1,100000 do redis.call('SET','user:'..i,i) end\" 0`. Count unique names with `redis-cli --scan --pattern 'user:*' | sort -u | wc -l`.",
+          "check": "On an empty test database, the count is 100000, and `DBSIZE` also returns 100000. `sort -u` removes keys that `SCAN` returned twice."
+        },
+        {
+          "id": "r1.2.pr.active-expiry",
+          "task": "Start a new empty Redis server. Note `expired_keys` in `INFO stats`. Create 10000 keys with `SET ... PX 100` in one `EVAL` loop. Do not read them.",
+          "check": "Run `DBSIZE` every few seconds until it returns 0. Then `expired_keys` is 10000 higher than before. The active cycle deleted the keys without any reads."
+        },
+        {
+          "id": "r1.2.pr.hash-field-ttl",
+          "task": "Run `DEL s:1`, then `HSET s:1 a 1 b 2`, then `HEXPIRE s:1 5 FIELDS 1 a`. Wait 6 seconds.",
+          "check": "`HGETALL s:1` returns only field `b`. `HTTL s:1 FIELDS 1 a` returns an array with one element, `-2`. `TTL s:1` returns `-1`."
+        }
+      ]
+    }
+  ]
+}
