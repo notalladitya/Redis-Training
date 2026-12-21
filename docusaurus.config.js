@@ -24,6 +24,8 @@ module.exports = {
     }],
   ],
   themeConfig: {
+    // Follow the light or dark setting of the system until the reader uses the theme toggle.
+    colorMode: {respectPrefersColorScheme: true},
     navbar: {
       title: 'Redis study guide',
       items: [{type: 'doc', docId: 'progress', label: 'Progress', position: 'left'}],

@@ -5,42 +5,53 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>How Redis expires keys</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23dc3726' d='M0 9 16 1 32 9 16 17ZM0 16 5 13 16 19 27 13 32 16 16 24ZM0 23 5 20 16 26 27 20 32 23 16 31Z'/%3E%3C/svg%3E">
+<script>
+  // Follow the theme that the reader chose on the course site, if any.
+  try { var t = localStorage.getItem("theme"); if (t === "dark" || t === "light") document.documentElement.setAttribute("data-theme", t); } catch (e) {}
+</script>
 <style>
-  :root { --bg:#ffffff; --fg:#1d2330; --muted:#5a6475; --card:#f4f6fa; --border:#d5dae3; --accent:#c62828; --btn:#1f4fa3; --btnfg:#ffffff; }
+  :root { --bg:#ffffff; --fg:#1c1e21; --muted:#525860; --card:#f5f6f7; --border:#dadde1; --accent:#bb3026; --accent-fg:#ffffff; --link:#bb3026; --focus:#bb3026; --btn2:#ebedf0; --btn2fg:#1c1e21; }
   @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) { --bg:#14171d; --fg:#e6e9ef; --muted:#a3acbb; --card:#1d2129; --border:#343a46; --accent:#ff7b7b; --btn:#5d8ee8; --btnfg:#0d1117; }
+    :root:not([data-theme="light"]) { --bg:#1b1b1d; --fg:#e3e3e3; --muted:#b4b8be; --card:#242526; --border:#444950; --accent:#ff897f; --accent-fg:#1b1b1d; --link:#ff897f; --focus:#ff897f; --btn2:#303846; --btn2fg:#e3e3e3; }
   }
-  :root[data-theme="dark"] { --bg:#14171d; --fg:#e6e9ef; --muted:#a3acbb; --card:#1d2129; --border:#343a46; --accent:#ff7b7b; --btn:#5d8ee8; --btnfg:#0d1117; }
+  :root[data-theme="dark"] { --bg:#1b1b1d; --fg:#e3e3e3; --muted:#b4b8be; --card:#242526; --border:#444950; --accent:#ff897f; --accent-fg:#1b1b1d; --link:#ff897f; --focus:#ff897f; --btn2:#303846; --btn2fg:#e3e3e3; }
   body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
   main { max-width:960px; margin:0 auto; padding:16px; }
+  .back-link { display:inline-block; font-size:0.875rem; margin:4px 0 8px; }
   h1 { font-size:1.5rem; margin:0.2em 0 0.4em; }
   h2 { font-size:1.15rem; margin:1.4em 0 0.4em; }
   p, li { max-width:72ch; }
   .muted { color:var(--muted); font-size:0.9rem; }
   svg { width:100%; height:auto; display:block; border:1px solid var(--border); border-radius:8px; }
   .controls { display:flex; gap:8px; align-items:center; margin:12px 0 4px; flex-wrap:wrap; }
-  button { background:var(--btn); color:var(--btnfg); border:0; border-radius:6px; padding:8px 16px; font-size:1rem; cursor:pointer; }
-  button:disabled { opacity:0.4; cursor:default; }
-  #caption { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px 14px; min-height:5.5em; }
-  #caption b { color:var(--accent); }
-  table { border-collapse:collapse; margin:8px 0; font-size:0.95rem; }
+  button { border:0; border-radius:6px; padding:8px 18px; font:600 1rem system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; cursor:pointer; }
+  #next { background:var(--accent); color:var(--accent-fg); }
+  #back { background:var(--btn2); color:var(--btn2fg); }
+  button:disabled { opacity:0.45; cursor:default; }
+  .keys { margin-left:auto; }
+  :focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+  #caption { background:var(--card); border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:6px; padding:12px 14px; min-height:5.5em; }
+  #caption b { color:var(--fg); }
+  table { border-collapse:collapse; margin:8px 0; font-size:0.95rem; display:block; overflow-x:auto; max-width:100%; }
   th, td { border:1px solid var(--border); padding:4px 10px; text-align:right; }
+  th { background:var(--card); }
   th:first-child, td:first-child { text-align:left; }
   code { font-family: ui-monospace, Consolas, monospace; font-size:0.92em; }
-  a { color:var(--btn); }
-  /* SVG states */
-  .box rect, .box polygon { fill:#eef2f8; stroke:#6b7a90; stroke-width:1.5; }
-  .box text { fill:#1d2330; font:14px system-ui, sans-serif; }
-  .box text.small { font-size:12px; fill:#46505f; }
-  .box.on rect, .box.on polygon { fill:#ffe9a8; stroke:#c62828; stroke-width:3; }
-  .arrow { stroke:#6b7a90; stroke-width:1.8; fill:none; marker-end:url(#ah); }
-  .arrow.on { stroke:#c62828; stroke-width:3; marker-end:url(#ahOn); }
-  .lbl { font:12px system-ui, sans-serif; fill:#46505f; }
-  .lane { font:bold 16px system-ui, sans-serif; fill:#1d2330; }
+  a { color:var(--link); }
+  /* SVG states: the SVG keeps its white background in both themes. */
+  .box rect, .box polygon { fill:#f2f3f5; stroke:#7a7f87; stroke-width:1.5; }
+  .box text { fill:#1c1e21; font:14px system-ui, sans-serif; }
+  .box text.small { font-size:12px; fill:#4a4f57; }
+  .box.on rect, .box.on polygon { fill:#fbe4e2; stroke:#bb3026; stroke-width:3; }
+  .arrow { stroke:#7a7f87; stroke-width:1.8; fill:none; marker-end:url(#ah); }
+  .arrow.on { stroke:#bb3026; stroke-width:3; marker-end:url(#ahOn); }
+  .lbl { font:12px system-ui, sans-serif; fill:#4a4f57; }
+  .lane { font:bold 16px system-ui, sans-serif; fill:#1c1e21; }
 </style>
 </head>
 <body>
 <main>
+  <a class="back-link" href="../r1-2">Back to the course</a>
   <h1>How Redis expires keys</h1>
   <p class="muted">Source: the <a href="https://redis.io/docs/latest/commands/expire/">EXPIRE command page</a> (section "How Redis expires keys"), and the Redis 8.12.2 source: <a href="https://github.com/redis/redis/blob/8.12.2/src/expire.c"><code>expire.c</code></a> (<code>activeExpireCycle</code>), <code>db.c</code> (<code>expireIfNeeded</code>), <code>server.c</code> and <a href="https://github.com/redis/redis/blob/8.12.2/redis.conf"><code>redis.conf</code></a>. Checked on 2026-12-21.</p>
 
@@ -49,14 +60,14 @@
   <svg viewBox="0 0 900 600" role="img" aria-labelledby="svgTitle">
     <title id="svgTitle">Lazy expiry on access, and the active expiry cycle, with the DEL that goes to replicas and, if AOF is on, to the AOF file</title>
     <defs>
-      <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b7a90"/></marker>
-      <marker id="ahOn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c62828"/></marker>
+      <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7a7f87"/></marker>
+      <marker id="ahOn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#bb3026"/></marker>
     </defs>
     <rect x="0" y="0" width="900" height="600" fill="#ffffff"/>
 
     <text class="lane" x="20" y="30">Lazy expiry (on access)</text>
     <text class="lane" x="470" y="30">Active expiry (background, primary only)</text>
-    <line x1="450" y1="15" x2="450" y2="470" stroke="#d5dae3" stroke-width="2" stroke-dasharray="6 6"/>
+    <line x1="450" y1="15" x2="450" y2="470" stroke="#d0d3d8" stroke-width="2" stroke-dasharray="6 6"/>
 
     <!-- Lazy lane -->
     <g class="box" id="b-cmd"><rect x="20" y="50" width="400" height="44" rx="6"/>
@@ -127,6 +138,7 @@
     <button id="back" type="button">Back</button>
     <button id="next" type="button">Next</button>
     <span class="muted" id="count"></span>
+    <span class="muted keys">You can also use the left and right arrow keys.</span>
   </div>
   <div id="caption" aria-live="polite"></div>
 
@@ -191,8 +203,10 @@
   back.addEventListener("click", function () { if (i > 0) { i--; show(); } });
   next.addEventListener("click", function () { if (i < steps.length - 1) { i++; show(); } });
   document.addEventListener("keydown", function (e) {
-    if (e.key === "ArrowRight") next.click();
-    if (e.key === "ArrowLeft") back.click();
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.target.closest && e.target.closest("input, textarea, select, [contenteditable]")) return;
+    if (e.key === "ArrowRight") { e.preventDefault(); next.click(); }
+    if (e.key === "ArrowLeft") { e.preventDefault(); back.click(); }
   });
   show();
 })();

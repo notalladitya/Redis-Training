@@ -72,6 +72,25 @@ Use Docusaurus 3 with the classic preset, in docs-only mode (`routeBasePath: "/"
 
 If a site for another course already exists (for example `Redis-Training`), copy its `package.json`, `docusaurus.config.js`, `sidebars.js`, `src/`, `.github/` and `tools/`. Then change the course name, the ID prefix (`r`), the `localStorage` key (`redis-guide:progress:v1`) and the ID pattern in `src/progress.js`.
 
+### Look and design
+The site keeps the default Docusaurus look (Infima) and the system fonts. `src/css/custom.css` and the components in `src/` hold the design. Copy them for a new course. To give the course its own accent, change only the `--ifm-color-primary` tokens in `src/css/custom.css`.
+
+Follow these rules. They come from a design review with the [frontend-design skill](https://raw.githubusercontent.com/anthropics/skills/refs/heads/main/skills/frontend-design/SKILL.md).
+- **One bold element:** the topic opening. The "In plain words" text is a large lead paragraph with a 3px left rule in the accent colour. Keep all other parts quiet.
+- **Structure gives information:** use rows, hairlines and columns only where they show the content. Do not put every item in a card with a shadow.
+- **No template marks:** do not join meta text with middle dots ("A · B · C"). Do not use ALL-CAPS labels or monospace labels for small data.
+- **Progress:** use a slim rounded bar in the accent colour on a light grey track. Show "52%" and then "25 of 48 items" in muted text. The sidebar shows a small grey percent badge. A topic that you marked complete shows a green "✓". 100% does not make a topic complete.
+- **Study links:** show each link as a row with the checkbox on the left. The row has the title, a visual label (for example "🎨 Diagram"), the source, the type as an outlined tag, the date, the description and "Covers:" with links to the subtopics. Each level heading has one line that tells what the level is for. Not-recommended links are muted, and their reason is in a warning note.
+- **Engineering blogs:** show Problem, Change and Result as three columns with arrows between them. Result has a green left rule.
+- **Choose it or not:** show "Choose it when" (✓) and "Avoid it when" (✕) side by side. Put the reason under each case in muted text.
+- **Questions:** the number, the question and "I answered it" are on one row. The "Show answer" box is under the question, and "I checked my answer" is in the answer.
+- **Concerns:** show the terms as a two-column glossary. Show each best practice as a row, with "Why" and "Why not always" in two small columns.
+- **Practice:** show the tasks as a numbered list. Show "Check" in an inset block with a left rule.
+- **Progress page:** show a table for each topic (ticks, first tick, last tick, time span such as "1 day 1 h"). Show a vertical timeline with one dot for each day. When there are no ticks, show one sentence that links to the first topic.
+- **Explainer pages:** use the accent colour for the active step and the "Next" button. Add a dark mode for the page, but keep the white background `<rect>` of the SVG. Add a "Back to the course" link, visible focus and the left and right arrow keys.
+- **Motion:** use motion only when the reader does something, for example to open an answer or to fill a bar. Turn it off when the system asks for reduced motion.
+- **Quality:** the site works at 390 px width with no horizontal scroll. Focus is visible. Text has good contrast in the light and the dark theme. The theme follows the system until the reader uses the toggle.
+
 ## 3. Progress and IDs
 
 Every item that has a checkbox has an `id`. The progress is a map from the `id` to the state, plus a log of each change:

@@ -21,8 +21,13 @@ for (const phase of phases) {
   groups.set(phase.id, phase.topics.flatMap(t => groups.get(t.id)));
 }
 
+// Done items, all items and the percent (rounded down) of a topic or a phase.
+export function counts(id, items) {
+  const ids = groups.get(id) || [];
+  const done = ids.filter(key => items[key]?.done).length;
+  return {done, total: ids.length, value: ids.length ? Math.floor(100 * done / ids.length) : 0};
+}
+
 export function percentage(id, items) {
-  const ids = groups.get(id);
-  const count = ids.filter(key => items[key]?.done).length;
-  return ids.length ? Math.floor(100 * count / ids.length) : 0;
+  return counts(id, items).value;
 }

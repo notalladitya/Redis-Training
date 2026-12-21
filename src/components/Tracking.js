@@ -1,6 +1,6 @@
 import React, {createContext, useContext, useEffect, useState} from 'react';
 import Link from '@docusaurus/Link';
-import {percentage, topics} from '../course';
+import {counts, topics} from '../course';
 import {empty, merge, progressKey, timestamp} from '../progress';
 
 const Context = createContext(null);
@@ -91,13 +91,50 @@ export function Check({id, label}) {
   );
 }
 
-export function Meter({id}) {
+// "23%" and "12 of 51 items" for a topic or a phase.
+export function ProgressSummary({id}) {
   const {progress} = useProgress();
-  const value = percentage(id, progress.items);
+  const {done, total, value} = counts(id, progress.items);
   return (
-    <span data-group={id}>
-      <progress aria-label={id + ' progress'} max="100" value={value} /> {value}%
+    <span className="progress-summary">
+      <span className="progress-summary__value">{value}%</span>{' '}
+      <span className="progress-summary__count">{done} of {total} items</span>
     </span>
+  );
+}
+
+// A slim bar. `name` is the topic or phase title for screen readers.
+export function ProgressTrack({id, name, size = 'md'}) {
+  const {progress} = useProgress();
+  const {done, total, value} = counts(id, progress.items);
+  return (
+    <div className={`progress-track progress-track--${size}`} role="progressbar"
+      aria-label={`${name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={value}
+      aria-valuetext={`${done} of ${total} study items, ${value} percent`} data-group={id}>
+      <div className="progress-fill" style={{'--progress': value + '%'}} />
+    </div>
+  );
+}
+
+// The green check for a topic that you marked complete (a manual tick, not 100%).
+export function CompleteMark({id, text = 'Complete'}) {
+  const {progress} = useProgress();
+  return progress.items[id]?.done ? <span className="progress-complete-mark">✓ {text}</span> : null;
+}
+
+// Topic page header: the "Topic complete" box, the summary and the bar.
+export function TopicProgress({id}) {
+  const topic = topics.get(id);
+  return (
+    <div className="progress-block">
+      <div className="progress-row">
+        <label className="progress-topic-check">
+          <Check id={id} label="Topic complete" /> Topic complete <CompleteMark id={id} text="" />
+        </label>
+        <ProgressSummary id={id} />
+      </div>
+      <ProgressTrack id={id} name={topic?.title || id} />
+    </div>
   );
 }
 

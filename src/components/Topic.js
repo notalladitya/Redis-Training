@@ -3,13 +3,23 @@ import Heading from '@theme/Heading';
 import useBaseUrl from '@docusaurus/useBaseUrl';
 import {Marked, Renderer} from 'marked';
 import {topics} from '../course';
-import {Check, Meter, TopicLink} from './Tracking';
+import {Check, TopicLink, TopicProgress} from './Tracking';
 
 const levels = {
   basic: 'Basic', moderate: 'Moderate', expert: 'Expert',
   more: 'More', notRecommended: 'Not recommended',
 };
-const visuals = {diagram: '🎨', interactive: '🕹️', video: '🎬'};
+// One short line under each level heading: what the level is for.
+const levelNotes = {
+  basic: 'Start here. These links explain the main ideas in simple words.',
+  moderate: 'Read these next. They give the details that you need for daily work.',
+  expert: 'Read these for interviews and production work. They explain the internals.',
+  more: 'Use these links for a different view or for more practice. They are optional.',
+  notRecommended: 'Do not study from these links. Each link gives the reason. They do not count toward your progress.',
+};
+const visuals = {
+  diagram: ['🎨', 'Diagram'], interactive: ['🕹️', 'Interactive'], video: ['🎬', 'Video'],
+};
 
 const renderer = new Renderer();
 renderer.link = function (token) {
@@ -19,139 +29,244 @@ renderer.link = function (token) {
 const markdown = new Marked({renderer});
 
 // Markdown comes only from the checked-in course files, never from progress imports.
-function Text({children, label}) {
+function Text({children, className = 'md'}) {
+  return <div className={className} dangerouslySetInnerHTML={{__html: markdown.parse(children)}} />;
+}
+
+// "Covers:" and the subtopic labels as links to the subtopics on the same page.
+function Covers({labels, subtopics}) {
+  if (!labels?.length) return null;
+  const anchors = new Map(subtopics.map(s => [s.label, s.id]));
   return (
-    <>
-      {label && <strong>{label}</strong>}
-      <div dangerouslySetInnerHTML={{__html: markdown.parse(children)}} />
-    </>
+    <p className="covers">
+      <span className="covers__label">Covers:</span>{' '}
+      {labels.map((label, n) => (
+        <Fragment key={label}>
+          {n > 0 && ', '}
+          {anchors.has(label)
+            ? <a href={'#' + anchors.get(label)}>{label}</a>
+            : <span className="covers__plain">{label}</span>}
+        </Fragment>
+      ))}
+    </p>
   );
 }
 
-function Resources({items}) {
-  return items.map(item => <Resource key={item.id} item={item} />);
-}
-
-function Resource({item}) {
-  const path = useBaseUrl(item.path || '');
-  const meta = [...new Set([item.company, item.source, item.type, item.date].filter(Boolean))];
+function Resources({items, subtopics, muted = false}) {
   return (
-    <div id={item.id} className="margin-bottom--lg">
-      <Check id={item.id} label={item.title} />{' '}
-      {item.visual && <span title={item.visual}>{visuals[item.visual]} </span>}
-      <strong><a href={item.url || path} target="_blank" rel="noopener noreferrer">{item.title}</a></strong>
-      {meta.length > 0 && <div><small>{meta.join(' · ')}</small></div>}
-      {item.about && <Text>{item.about}</Text>}
-      {item.reason && <Text label="Reason">{item.reason}</Text>}
-      {item.problem && <>
-        <Text label="Problem">{item.problem}</Text>
-        <Text label="Change">{item.change}</Text>
-        <Text label="Result">{item.result}</Text>
-      </>}
-      <small>Covers {item.covers.join(' · ')}</small>
+    <div className={'entries' + (muted ? ' entries--muted' : '')}>
+      {items.map(item => <Resource key={item.id} item={item} subtopics={subtopics} />)}
     </div>
   );
 }
 
-function Cases({items}) {
-  return <ul>{items.map(({text, why}) => (
-    <li key={text}><Text>{text}</Text><Text label="Why">{why}</Text></li>
-  ))}</ul>;
+function Resource({item, subtopics}) {
+  const path = useBaseUrl(item.path || '');
+  const visual = visuals[item.visual];
+  const source = item.company && item.source?.startsWith(item.company) ? item.source
+    : [item.company, item.source].filter(Boolean).join(', ');
+  const showType = item.type && item.type !== item.visual;
+  return (
+    <div id={item.id} className="entry">
+      <div className="entry__mark"><Check id={item.id} label={item.title} /></div>
+      <div className="entry__body">
+        <p className="entry__title">
+          <a href={item.url || path} target="_blank" rel="noopener noreferrer">{item.title}</a>
+          {visual && <span className="visual-chip"><span aria-hidden="true">{visual[0]}</span> {visual[1]}</span>}
+        </p>
+        {(source || item.type || item.date) && (
+          <p className="entry__meta">
+            {source && <span>{source}</span>}
+            {showType && <span className="type-tag">{item.type}</span>}
+            {item.date && <span>{item.date}</span>}
+          </p>
+        )}
+        {item.about && <Text>{item.about}</Text>}
+        {item.problem && (
+          <div className="steps">
+            <div className="step">
+              <p className="step__label">Problem</p>
+              <Text>{item.problem}</Text>
+            </div>
+            <span className="step__arrow" aria-hidden="true" />
+            <div className="step">
+              <p className="step__label">Change</p>
+              <Text>{item.change}</Text>
+            </div>
+            <span className="step__arrow" aria-hidden="true" />
+            <div className="step step--result">
+              <p className="step__label">Result</p>
+              <Text>{item.result}</Text>
+            </div>
+          </div>
+        )}
+        {item.reason && (
+          <div className="reason-note">
+            <p className="small-label">Reason</p>
+            <Text>{item.reason}</Text>
+          </div>
+        )}
+        <Covers labels={item.covers} subtopics={subtopics} />
+      </div>
+    </div>
+  );
+}
+
+function Cases({items, kind}) {
+  return (
+    <ul className={`cases cases--${kind}`}>{items.map(({text, why}) => (
+      <li key={text} className="case">
+        <span className="case__mark" aria-hidden="true">{kind === 'when' ? '✓' : '✕'}</span>
+        <div>
+          <Text>{text}</Text>
+          <div className="case__why">
+            <span className="visually-hidden">Reason: </span>
+            <Text>{why}</Text>
+          </div>
+        </div>
+      </li>
+    ))}</ul>
+  );
 }
 
 function Alternatives({items}) {
   return (
-    <table>
-      <thead><tr><th>Option</th><th>Choose when</th><th>Avoid when</th></tr></thead>
-      <tbody>{items.map(row => (
-        <tr key={row.option}>
-          <th scope="row"><Text>{row.option}</Text></th>
-          <td><Text>{row.chooseWhen}</Text></td>
-          <td><Text>{row.avoidWhen}</Text></td>
-        </tr>
-      ))}</tbody>
-    </table>
+    <div className="table-scroll">
+      <table className="alternatives">
+        <thead><tr><th>Option</th><th>Choose when</th><th>Avoid when</th></tr></thead>
+        <tbody>{items.map(row => (
+          <tr key={row.option}>
+            <th scope="row"><Text>{row.option}</Text></th>
+            <td><Text>{row.chooseWhen}</Text></td>
+            <td><Text>{row.avoidWhen}</Text></td>
+          </tr>
+        ))}</tbody>
+      </table>
+    </div>
   );
 }
 
-function Concern({item}) {
+function Concern({item, subtopics}) {
   return (
     <>
       {item.terms.length > 0 && <>
-        <h4>Terms</h4>
-        <dl>{item.terms.map(({term, text}) => (
-          <Fragment key={term}><dt><strong>{term}</strong></dt><dd><Text>{text}</Text></dd></Fragment>
+        <h4 className="minor-heading">Terms</h4>
+        <dl className="glossary">{item.terms.map(({term, text}) => (
+          <div key={term} className="glossary__row">
+            <dt>{term}</dt>
+            <dd><Text>{text}</Text></dd>
+          </div>
         ))}</dl>
       </>}
-      {item.practices.length > 0 && <h4>Best practices</h4>}
-      {item.practices.map(p => (
-        <div key={p.id} id={p.id}>
-          <label><Check id={p.id} label={p.text} /> I follow this practice</label>
-          <Text>{p.text}</Text>
-          <Text label="Why">{p.why}</Text>
-          <Text label="Why not always">{p.whyNot}</Text>
-        </div>
-      ))}
-      {item.links.length > 0 && <h4>Links</h4>}
-      <Resources items={item.links} />
+      {item.practices.length > 0 && <>
+        <h4 className="minor-heading">Best practices</h4>
+        <div className="entries">{item.practices.map(p => (
+          <div key={p.id} id={p.id} className="entry">
+            <div className="entry__mark"><Check id={p.id} label={p.text} /></div>
+            <div className="entry__body">
+              <Text className="md practice-action">{p.text}</Text>
+              <div className="practice-reasons">
+                <div>
+                  <p className="small-label">Why</p>
+                  <Text>{p.why}</Text>
+                </div>
+                <div>
+                  <p className="small-label">Why not always</p>
+                  <Text>{p.whyNot}</Text>
+                </div>
+              </div>
+            </div>
+          </div>
+        ))}</div>
+      </>}
+      {item.links.length > 0 && <>
+        <h4 className="minor-heading">Links</h4>
+        <Resources items={item.links} subtopics={subtopics} />
+      </>}
     </>
   );
 }
 
 function Questions({items}) {
-  return <ol>{items.map(({id, q, a}) => (
-    <li id={id} key={id} className="margin-bottom--lg">
-      <Text>{q}</Text>
-      <label><Check id={id} label="I answered it" /> I answered it</label>
-      <details className="alert alert--secondary margin-top--sm">
-        <summary>Show answer</summary>
-        <Text>{a}</Text>
-        <label><Check id={id + '.ans'} label="I checked my answer" /> I checked my answer</label>
-      </details>
-    </li>
-  ))}</ol>;
+  return (
+    <ol className="numbered">{items.map(({id, q, a}) => (
+      <li id={id} key={id} className="numbered__item">
+        <div className="numbered__head">
+          <Text className="md numbered__text">{q}</Text>
+          <label className="inline-check"><Check id={id} label="I answered it" /> I answered it</label>
+        </div>
+        <details className="answer">
+          <summary>Show answer</summary>
+          <div className="answer__body">
+            <Text>{a}</Text>
+            <label className="inline-check"><Check id={id + '.ans'} label="I checked my answer" /> I checked my answer</label>
+          </div>
+        </details>
+      </li>
+    ))}</ol>
+  );
+}
+
+function Practice({items}) {
+  return (
+    <ol className="numbered">{items.map(p => (
+      <li key={p.id} id={p.id} className="numbered__item">
+        <div className="numbered__head">
+          <Text className="md numbered__text">{p.task}</Text>
+          <label className="inline-check"><Check id={p.id} label={p.task} /> I completed this task</label>
+        </div>
+        <div className="inset">
+          <p className="small-label">Check</p>
+          <Text>{p.check}</Text>
+        </div>
+      </li>
+    ))}</ol>
+  );
 }
 
 // Generate the headings and TOC together so empty sections disappear from both.
+// Sections with the same `group` render side by side in one wrapper.
 function sectionsFor(id) {
   const t = topics.get(id);
+  const subs = t.subtopics;
   const sections = [];
-  function add(value, body, level = 2, anchor = value.toLowerCase().replaceAll(' ', '-')) {
-    sections.push({value, id: anchor, level, body});
+  function add(value, body, level = 2, anchor = value.toLowerCase().replaceAll(' ', '-'), extra = {}) {
+    sections.push({value, id: anchor, level, body, ...extra});
   }
 
-  if (t.plain) add('In plain words', <Text>{t.plain}</Text>);
+  if (t.plain) add('In plain words', <Text className="md topic-lead">{t.plain}</Text>, 2, undefined,
+    {headingClass: 'quiet-heading'});
   if (t.before.length) add('Before you start', <ul>{t.before.map(ref => (
     <li key={ref}><TopicLink id={ref} /></li>
   ))}</ul>);
-  if (t.subtopics.length) add('Subtopics', t.subtopics.map(s => (
-    <div key={s.id} id={s.id}>
-      <label><Check id={s.id} label={s.label} /> <strong>{s.label}</strong></label>
-      <Text>{s.details}</Text>
+  if (subs.length) add('Subtopics', <div className="entries">{subs.map(s => (
+    <div key={s.id} id={s.id} className="entry">
+      <div className="entry__mark"><Check id={s.id} label={s.label} /></div>
+      <div className="entry__body">
+        <p className="entry__title">{s.label}</p>
+        <Text>{s.details}</Text>
+      </div>
     </div>
-  )));
+  ))}</div>);
   const available = Object.keys(levels).filter(key => t.links[key].length);
   if (available.length) add('Study links');
-  for (const key of available) add(levels[key], <Resources items={t.links[key]} />, 3);
-  if (t.blogs.length) add('Engineering blogs', <Resources items={t.blogs} />);
+  for (const key of available) add(levels[key], <>
+    <p className="level-note">{levelNotes[key]}</p>
+    <Resources items={t.links[key]} subtopics={subs} muted={key === 'notRecommended'} />
+  </>, 3);
+  if (t.blogs.length) add('Engineering blogs', <Resources items={t.blogs} subtopics={subs} />);
   const choice = t.choose;
   if (choice && Object.values(choice).some(rows => rows.length)) {
     add('Choose it or not');
-    if (choice.when.length) add('Choose it when', <Cases items={choice.when} />, 3);
-    if (choice.avoid.length) add('Avoid it when', <Cases items={choice.avoid} />, 3);
+    if (choice.when.length) add('Choose it when', <Cases items={choice.when} kind="when" />, 3, undefined, {group: 'choose-pair'});
+    if (choice.avoid.length) add('Avoid it when', <Cases items={choice.avoid} kind="avoid" />, 3, undefined, {group: 'choose-pair'});
     if (choice.alternatives.length) add('Alternatives', <Alternatives items={choice.alternatives} />, 3);
   }
   if (t.concerns.length) add('Concerns');
-  for (const c of t.concerns) add(c.label, <Concern item={c} />, 3, c.id.replaceAll('.', '-'));
+  for (const c of t.concerns) add(c.label, <Concern item={c} subtopics={subs} />, 3, c.id.replaceAll('.', '-'));
   if (t.questions.length) add('Interview questions', <Questions items={t.questions} />);
-  if (t.explainers.length) add('Explainers', <Resources items={t.explainers} />);
-  if (t.practice.length) add('Practice', <ol>{t.practice.map(p => (
-    <li key={p.id} id={p.id}>
-      <Text>{p.task}</Text>
-      <Text label="Check">{p.check}</Text>
-      <label><Check id={p.id} label={p.task} /> I completed this task</label>
-    </li>
-  ))}</ol>);
+  if (t.explainers.length) add('Explainers', <Resources items={t.explainers} subtopics={subs} />);
+  if (t.practice.length) add('Practice', <Practice items={t.practice} />);
   return sections;
 }
 
@@ -159,18 +274,34 @@ export function tocFor(id) {
   return sectionsFor(id).map(({value, id, level}) => ({value, id, level}));
 }
 
-export default function Topic({id}) {
+function Section({section}) {
   return (
     <>
-      <p>
-        <label><Check id={id} label="Topic complete" /> Topic complete</label>{' '}
-        <Meter id={id} />
-      </p>
-      {sectionsFor(id).map(section => (
-        <Fragment key={section.id}>
-          <Heading as={'h' + section.level} id={section.id}>{section.value}</Heading>
-          {section.body}
-        </Fragment>
+      <Heading as={'h' + section.level} id={section.id} className={section.headingClass}>{section.value}</Heading>
+      {section.body}
+    </>
+  );
+}
+
+export default function Topic({id}) {
+  // Put consecutive sections of one group into one wrapper.
+  const blocks = [];
+  for (const section of sectionsFor(id)) {
+    const last = blocks.at(-1);
+    if (section.group && last?.group === section.group) last.sections.push(section);
+    else blocks.push({group: section.group, sections: [section]});
+  }
+  return (
+    <>
+      <TopicProgress id={id} />
+      {blocks.map(block => block.group ? (
+        <div key={block.sections[0].id} className={block.group}>
+          {block.sections.map(section => (
+            <div key={section.id} className={block.group + '__col'}><Section section={section} /></div>
+          ))}
+        </div>
+      ) : (
+        <Fragment key={block.sections[0].id}><Section section={block.sections[0]} /></Fragment>
       ))}
     </>
   );
