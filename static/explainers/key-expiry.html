@@ -22,7 +22,10 @@
   h2 { font-size:1.15rem; margin:1.4em 0 0.4em; }
   p, li { max-width:72ch; }
   .muted { color:var(--muted); font-size:0.9rem; }
-  svg { width:100%; height:auto; display:block; border:1px solid var(--border); border-radius:8px; }
+  svg { box-sizing:border-box; width:100%; height:auto; display:block; border:1px solid var(--border); border-radius:8px; }
+  /* On a phone, the diagram keeps a readable size and scrolls inside its own box. */
+  .figure { overflow-x:auto; }
+  @media (max-width: 640px) { .figure svg { min-width:680px; } }
   .controls { display:flex; gap:8px; align-items:center; margin:12px 0 4px; flex-wrap:wrap; }
   button { border:0; border-radius:6px; padding:8px 18px; font:600 1rem system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; cursor:pointer; }
   #next { background:var(--accent); color:var(--accent-fg); }
@@ -57,6 +60,7 @@
 
   <p>Redis deletes an expired key in two ways. <b>Lazy expiry</b> checks the key when a command reads or writes it. <b>Active expiry</b> is a background job that looks at keys with a TTL, so that keys that nobody reads also go away. Use <b>Next</b> to step through both paths.</p>
 
+  <div class="figure" tabindex="0" role="group" aria-label="Diagram">
   <svg viewBox="0 0 900 600" role="img" aria-labelledby="svgTitle">
     <title id="svgTitle">Lazy expiry on access, and the active expiry cycle, with the DEL that goes to replicas and, if AOF is on, to the AOF file</title>
     <defs>
@@ -67,7 +71,7 @@
 
     <text class="lane" x="20" y="30">Lazy expiry (on access)</text>
     <text class="lane" x="470" y="30">Active expiry (background, primary only)</text>
-    <line x1="450" y1="15" x2="450" y2="470" stroke="#d0d3d8" stroke-width="2" stroke-dasharray="6 6"/>
+    <line x1="450" y1="15" x2="450" y2="485" stroke="#d0d3d8" stroke-width="2" stroke-dasharray="6 6"/>
 
     <!-- Lazy lane -->
     <g class="box" id="b-cmd"><rect x="20" y="50" width="400" height="44" rx="6"/>
@@ -79,8 +83,8 @@
     <text class="lbl" x="30" y="215">no</text>
     <g class="box" id="b-run"><rect x="20" y="242" width="150" height="56" rx="6"/>
       <text x="32" y="266">Run the</text><text x="32" y="286">command</text></g>
-    <path class="arrow" id="a-check-role" d="M220,200 L220,236"/>
-    <text class="lbl" x="228" y="224">yes</text>
+    <path class="arrow" id="a-check-role" d="M220,200 L220,218 L300,218 L300,236"/>
+    <text class="lbl" x="228" y="212">yes</text>
     <g class="box" id="b-role"><polygon points="300,238 400,268 300,298 200,268"/>
       <text x="262" y="273">Primary?</text></g>
     <path class="arrow" id="a-role-del" d="M300,298 L300,330"/>
@@ -88,8 +92,8 @@
     <g class="box" id="b-lazydel"><rect x="190" y="332" width="240" height="66" rx="6"/>
       <text x="202" y="355">Delete k, then run the</text><text x="202" y="373">command as if k is missing</text>
       <text class="small" x="202" y="390">stat: expired_keys + 1</text></g>
-    <path class="arrow" id="a-role-rep" d="M200,268 L110,268 L110,330"/>
-    <text class="lbl" x="130" y="262">no (replica)</text>
+    <path class="arrow" id="a-role-rep" d="M200,268 L185,268 L185,316 L100,316 L100,330"/>
+    <text class="lbl" x="104" y="311">no (replica)</text>
     <g class="box" id="b-replica"><rect x="20" y="332" width="160" height="96" rx="6"/>
       <text x="30" y="355">Reply as if k</text><text x="30" y="373">is missing, but</text><text x="30" y="391">keep k in memory.</text>
       <text class="small" x="30" y="410">Wait for the DEL</text><text class="small" x="30" y="424">from the primary.</text></g>
@@ -115,15 +119,15 @@
     <g class="box" id="b-activedel"><rect x="520" y="258" width="320" height="50" rx="6"/>
       <text x="532" y="280">Delete each sampled key whose TTL</text>
       <text x="532" y="298">is in the past</text></g>
-    <path class="arrow" id="a-del-test" d="M680,308 L680,330"/>
-    <g class="box" id="b-test"><polygon points="680,332 860,372 680,412 500,372"/>
-      <text x="590" y="362">Database not done, and</text><text x="590" y="380">over 10% expired or</text><text x="590" y="398">sample empty?</text></g>
-    <path class="arrow" id="a-test-repeat" d="M860,372 L880,372 L880,201 L842,201"/>
+    <path class="arrow" id="a-del-test" d="M680,308 L680,328"/>
+    <g class="box" id="b-test"><polygon points="680,330 860,376 680,422 500,376"/>
+      <text x="680" y="366" text-anchor="middle">Database not done, and</text><text x="680" y="384" text-anchor="middle">over 10% expired or</text><text x="680" y="402" text-anchor="middle">sample empty?</text></g>
+    <path class="arrow" id="a-test-repeat" d="M860,376 L891,376 L891,201 L842,201"/>
     <text class="lbl" x="846" y="300">yes:</text><text class="lbl" x="846" y="314">repeat</text>
-    <path class="arrow" id="a-test-next" d="M680,412 L680,432"/>
-    <text class="lbl" x="688" y="426">no</text>
-    <g class="box" id="b-next"><rect x="540" y="434" width="280" height="34" rx="6"/>
-      <text x="552" y="456">Go to the next database, or stop</text></g>
+    <path class="arrow" id="a-test-next" d="M680,422 L680,444"/>
+    <text class="lbl" x="688" y="438">no</text>
+    <g class="box" id="b-next"><rect x="540" y="446" width="280" height="34" rx="6"/>
+      <text x="552" y="468">Go to the next database, or stop</text></g>
 
     <!-- Propagation -->
     <path class="arrow" id="a-lazy-prop" d="M310,398 L310,505"/>
@@ -133,6 +137,7 @@
       <text x="215" y="549">file if AOF is on (UNLINK if lazyfree-lazy-expire is yes).</text>
       <text class="small" x="215" y="570">Replicas delete k only when this DEL arrives. A promoted replica starts to expire keys itself.</text></g>
   </svg>
+  </div>
 
   <div class="controls">
     <button id="back" type="button">Back</button>

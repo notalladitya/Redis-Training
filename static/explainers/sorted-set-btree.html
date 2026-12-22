@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How a large sorted set finds a rank</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23dc3726' d='M0 9 16 1 32 9 16 17ZM0 16 5 13 16 19 27 13 32 16 16 24ZM0 23 5 20 16 26 27 20 32 23 16 31Z'/%3E%3C/svg%3E">
+<script>
+  // Follow the theme that the reader chose on the course site, if any.
+  try { var t = localStorage.getItem("theme"); if (t === "dark" || t === "light") document.documentElement.setAttribute("data-theme", t); } catch (e) {}
+</script>
+<style>
+  :root { --bg:#ffffff; --fg:#1c1e21; --muted:#525860; --card:#f5f6f7; --border:#dadde1; --accent:#bb3026; --accent-fg:#ffffff; --link:#bb3026; --focus:#bb3026; --btn2:#ebedf0; --btn2fg:#1c1e21; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg:#1b1b1d; --fg:#e3e3e3; --muted:#b4b8be; --card:#242526; --border:#444950; --accent:#ff897f; --accent-fg:#1b1b1d; --link:#ff897f; --focus:#ff897f; --btn2:#303846; --btn2fg:#e3e3e3; }
+  }
+  :root[data-theme="dark"] { --bg:#1b1b1d; --fg:#e3e3e3; --muted:#b4b8be; --card:#242526; --border:#444950; --accent:#ff897f; --accent-fg:#1b1b1d; --link:#ff897f; --focus:#ff897f; --btn2:#303846; --btn2fg:#e3e3e3; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width:960px; margin:0 auto; padding:16px; }
+  .back-link { display:inline-block; font-size:0.875rem; margin:4px 0 8px; }
+  h1 { font-size:1.5rem; margin:0.2em 0 0.4em; }
+  h2 { font-size:1.15rem; margin:1.4em 0 0.4em; }
+  p, li { max-width:72ch; }
+  .muted { color:var(--muted); font-size:0.9rem; }
+  svg { box-sizing:border-box; width:100%; height:auto; display:block; border:1px solid var(--border); border-radius:8px; }
+  /* On a phone, the diagram keeps a readable size and scrolls inside its own box. */
+  .figure { overflow-x:auto; }
+  @media (max-width: 640px) { .figure svg { min-width:680px; } }
+  :focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+  table { border-collapse:collapse; margin:8px 0; font-size:0.95rem; display:block; overflow-x:auto; max-width:100%; }
+  th, td { border:1px solid var(--border); padding:4px 10px; text-align:right; }
+  th { background:var(--card); }
+  th:first-child, td:first-child { text-align:left; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size:0.92em; }
+  a { color:var(--link); }
+  /* SVG states: the SVG keeps its white background in both themes. */
+  .box rect, .box polygon { fill:#f2f3f5; stroke:#7a7f87; stroke-width:1.5; }
+  .box text { fill:#1c1e21; font:14px system-ui, sans-serif; }
+  .box text.small { font-size:12px; fill:#4a4f57; }
+  .box.on rect, .box.on polygon { fill:#fbe4e2; stroke:#bb3026; stroke-width:3; }
+  .arrow { stroke:#7a7f87; stroke-width:1.8; fill:none; marker-end:url(#ah); }
+  .arrow.on { stroke:#bb3026; stroke-width:3; marker-end:url(#ahOn); }
+  .lbl { font:12px system-ui, sans-serif; fill:#4a4f57; }
+  .lane { font:bold 16px system-ui, sans-serif; fill:#1c1e21; }
+  .hit rect { fill:#fbe4e2; stroke:#bb3026; stroke-width:2.5; }
+  .badge circle { fill:#bb3026; }
+  .badge text { fill:#ffffff; font:bold 14px system-ui, sans-serif; text-anchor:middle; }
+  .mono { font:13px ui-monospace, Consolas, monospace; fill:#1c1e21; }
+</style>
+</head>
+<body>
+<main>
+  <a class="back-link" href="../r2-5">Back to the course</a>
+  <h1>How a large sorted set finds a rank</h1>
+  <p class="muted">Source: the Redis 8.12.2 source, <a href="https://github.com/redis/redis/blob/8.12.2/src/zset_btree.c"><code>zset_btree.c</code></a> (the comment at the top, <code>zbtreeRank</code> and <code>zbtScoreRank</code>) and <a href="https://github.com/redis/redis/blob/8.12.2/src/t_zset.c"><code>t_zset.c</code></a>. Checked on 2026-12-22.</p>
+
+  <p>Since Redis 8.12, a large sorted set has the encoding <code>btree</code>. It has two parts. The <b>member index</b> is a hash table that finds a member by its name. The <b>score tree</b> is a B+ tree that keeps all members in the order of score, and then of name. The picture shows how <code>ZRANK board eve</code> uses both parts.</p>
+
+  <div class="figure" tabindex="0" role="group" aria-label="Diagram">
+  <svg viewBox="0 0 890 545" role="img" aria-labelledby="svgTitle">
+    <title id="svgTitle">ZRANK finds the member in a hash index, reads its position in a leaf of the B+ tree, and adds the member counts of the children to the left</title>
+    <defs>
+      <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7a7f87"/></marker>
+      <marker id="ahOn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#bb3026"/></marker>
+    </defs>
+    <rect x="0" y="0" width="890" height="545" fill="#ffffff"/>
+    <text class="lane" x="20" y="30">Member index (hash table)</text>
+    <text class="lane" x="330" y="30">Score tree (B+ tree)</text>
+    <g class="box"><rect x="20" y="50" width="220" height="318" rx="6"/></g>
+    <text class="lbl" x="34" y="74">hash tag of</text>
+    <text class="lbl" x="160" y="74">leaf ID</text>
+    <g class="box"><rect x="30" y="84" width="200" height="28" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="42" y="103">hal</text>
+    <text class="mono" x="178" y="103">3</text>
+    <g class="box"><rect x="30" y="118" width="200" height="28" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="42" y="137">bob</text>
+    <text class="mono" x="178" y="137">1</text>
+    <g class="box"><rect x="30" y="152" width="200" height="28" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="42" y="171">dan</text>
+    <text class="mono" x="178" y="171">2</text>
+    <g class="box"><rect x="30" y="186" width="200" height="28" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="42" y="205">gus</text>
+    <text class="mono" x="178" y="205">3</text>
+    <g class="box"><rect x="30" y="220" width="200" height="28" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="42" y="239">ana</text>
+    <text class="mono" x="178" y="239">1</text>
+    <g class="box"><rect x="30" y="254" width="200" height="28" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="42" y="273">fay</text>
+    <text class="mono" x="178" y="273">2</text>
+    <g class="box"><rect x="30" y="288" width="200" height="28" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="42" y="307">cyd</text>
+    <text class="mono" x="178" y="307">1</text>
+    <g class="box hit"><rect x="30" y="322" width="200" height="28" rx="4" /></g>
+    <text class="mono" x="42" y="341">eve</text>
+    <text class="mono" x="178" y="341">2</text>
+    <g class="box"><rect x="330" y="50" width="540" height="104" rx="6"/></g>
+    <text class="lbl" x="344" y="72">Inner page: the highest score and the number of members below each child</text>
+    <g class="box hit"><rect x="342" y="82" width="164" height="60" rx="4" /></g>
+    <text class="mono" x="356" y="107">max score 30</text>
+    <text class="mono" x="356" y="129">count 3</text>
+    <g class="box"><rect x="518" y="82" width="164" height="60" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="532" y="107">max score 55</text>
+    <text class="mono" x="532" y="129">count 3</text>
+    <g class="box"><rect x="694" y="82" width="164" height="60" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="708" y="107">max score 90</text>
+    <text class="mono" x="708" y="129">count 2</text>
+    <g class="box"><rect x="330" y="230" width="164" height="138" rx="6"/></g>
+    <text class="lbl" x="342" y="252">Leaf 1</text>
+    <g class="box"><rect x="340" y="262" width="144" height="27" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="352" y="280">ana</text>
+    <text class="mono" x="448" y="280">10</text>
+    <g class="box"><rect x="340" y="295" width="144" height="27" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="352" y="313">bob</text>
+    <text class="mono" x="448" y="313">20</text>
+    <g class="box"><rect x="340" y="328" width="144" height="27" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="352" y="346">cyd</text>
+    <text class="mono" x="448" y="346">30</text>
+    <path class="arrow" d="M424,142 L424,188 L412,188 L412,228"/>
+    <g class="box"><rect x="518" y="230" width="164" height="138" rx="6"/></g>
+    <text class="lbl" x="530" y="252">Leaf 2</text>
+    <g class="box"><rect x="528" y="262" width="144" height="27" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="540" y="280">dan</text>
+    <text class="mono" x="636" y="280">40</text>
+    <g class="box hit"><rect x="528" y="295" width="144" height="27" rx="4" /></g>
+    <text class="mono" x="540" y="313">eve</text>
+    <text class="mono" x="636" y="313">40</text>
+    <g class="box"><rect x="528" y="328" width="144" height="27" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="540" y="346">fay</text>
+    <text class="mono" x="636" y="346">55</text>
+    <g class="box"><rect x="706" y="230" width="164" height="138" rx="6"/></g>
+    <text class="lbl" x="718" y="252">Leaf 3</text>
+    <g class="box"><rect x="716" y="262" width="144" height="27" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="728" y="280">gus</text>
+    <text class="mono" x="824" y="280">70</text>
+    <g class="box"><rect x="716" y="295" width="144" height="27" rx="4" style="fill:#ffffff"/></g>
+    <text class="mono" x="728" y="313">hal</text>
+    <text class="mono" x="824" y="313">90</text>
+    <path class="arrow" d="M776,142 L776,188 L788,188 L788,228"/>
+    <path class="arrow on" d="M600,230 L600,144"/>
+    <path class="arrow" d="M496,300 L516,300" marker-start="url(#ah)"/>
+    <path class="arrow" d="M684,300 L704,300" marker-start="url(#ah)"/>
+    <path class="arrow on" d="M230,336 L284,336 L284,400 L600,400 L600,370"/>
+    <g class="badge"><circle cx="284" cy="368" r="12"/><text x="284" y="373">1</text></g>
+    <g class="badge"><circle cx="666" cy="246" r="12"/><text x="666" y="251">2</text></g>
+    <g class="badge"><circle cx="600" cy="190" r="12"/><text x="600" y="195">3</text></g>
+    <text class="lbl" x="300" y="420">the leaf ID leads to leaf 2</text>
+    <text class="lbl" x="620" y="186">go up, and add</text>
+    <text class="lbl" x="620" y="202">the counts to the left</text>
+    <g class="box"><rect x="20" y="444" width="850" height="80" rx="6"/></g>
+    <text class="mono" x="36" y="472">ZRANK board eve &#160;&#160; = 1 (position in leaf 2) + 3 (count of the child to the left) = 4</text>
+    <text class="mono" x="36" y="500">ZREVRANK board eve = 8 (members) - 4 (rank) - 1 = 3</text>
+  </svg>
+  </div>
+  <p class="muted">The picture is simplified. A set with 8 short members is a listpack by default, and real leaves are larger. The index stores one byte of the hash of each member, not the name.</p>
+
+  <h2>The three steps of ZRANK</h2>
+  <ol>
+    <li><b>Find the leaf.</b> Redis calculates the hash of <code>eve</code> and looks in the member index. The entry gives a leaf ID. Redis then compares the full name in that leaf, because two names can have the same hash byte.</li>
+    <li><b>Read the position.</b> <code>eve</code> is at position 1 in leaf 2, because positions start at 0. <code>dan</code> has the same score, so the names decide the order.</li>
+    <li><b>Add the counts.</b> Redis goes from the leaf up to the root. On each level, it adds the counts of the children to the left. It does not read the members of those children.</li>
+  </ol>
+
+  <h2>Other commands on the same structure</h2>
+  <ul>
+    <li><code>ZSCORE</code> uses only step 1, and then it reads the score in the leaf.</li>
+    <li><code>ZRANGE board 40 70 BYSCORE</code> starts at the root. It uses the highest scores to go down to the first leaf. Then it follows the links between the leaves.</li>
+    <li><code>ZRANGE board 4 6</code> also starts at the root, but it uses the counts to find rank 4.</li>
+    <li><code>ZADD</code> with a new score can move a member to another leaf. Redis then changes the counts and the leaf ID.</li>
+  </ul>
+
+  <h2>Limits in the 8.12.2 source</h2>
+  <table>
+    <tr><th>Limit</th><th>Value</th></tr>
+    <tr><td>Members in one leaf</td><td>96</td></tr>
+    <tr><td>Bytes that Redis requests for one leaf</td><td>4095</td></tr>
+    <tr><td>Children of one inner page</td><td>32</td></tr>
+    <tr><td>Member size that gets its own allocation</td><td>320 bytes or more</td></tr>
+  </table>
+
+  <h2>What changed from the skiplist</h2>
+  <ul>
+    <li>Before 8.12, a large sorted set had the encoding <code>skiplist</code>: a hash table and a skiplist with one node for each member.</li>
+    <li>A skiplist finds a rank in a similar way. Each forward pointer has a <b>span</b>, which is the distance to the next node on that level. Redis adds the spans on the search path.</li>
+    <li>In 8.12.2, Redis uses a skiplist only as a temporary structure in <code>ZUNION</code>, <code>ZINTER</code>, <code>ZDIFF</code> and their <code>STORE</code> forms.</li>
+    <li>The limits for the small listpack encoding did not change: 128 members, and 64 bytes for each member.</li>
+  </ul>
+  <p class="muted">Not shown: how leaves split and join, how Redis packs the scores, and how the member index grows.</p>
+</main>
+</body>
+</html>

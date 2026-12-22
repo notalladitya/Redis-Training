@@ -1001,7 +1001,7 @@
         },
         {
           "id": "r1.1.pr.insight",
-          "task": "Create a user-defined network with `docker network create redis-net`. Run Redis as container `redis` on it. Run Redis Insight on it with `-p 127.0.0.1:5540:5540`. Open `http://localhost:5540` and add host `redis`, port 6379, and your password. Run `SET a 1` in `redis-cli`. Start the Profiler, then run `GET a`.",
+          "task": "Create a user-defined network with `docker network create redis-net`. Run Redis as container `redis` on it. Run Redis Insight on it with `-p 127.0.0.1:5540:5540`. Open `http://localhost:5540`. Read the licence terms on the first screen, and accept them to continue. Add host `redis`, port 6379, and your password.\n\nRun `SET a 1` in `redis-cli`. Start the Profiler, then run `GET a`.",
           "check": "The Browser shows the key `a` with the value `1`. The Profiler shows the `GET a` command."
         }
       ]

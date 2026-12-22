@@ -1,3 +1,4 @@
 module.exports = [
   require("./phase-1.json"),
+  require("./phase-2.json"),
 ];
