@@ -1,0 +1,879 @@
+{
+  "id": "r6",
+  "title": "Phase 6: Interview and case studies",
+  "topics": [
+    {
+      "id": "r6.1",
+      "title": "Design questions that use Redis",
+      "before": [
+        "r4.1",
+        "r4.2",
+        "r4.4",
+        "r5.4"
+      ],
+      "plain": "A design question is like the plan for a kitchen: you first ask how many guests come, and then you choose the stove. Redis is one tool in the kitchen, and you must say why you need it and what happens when it breaks.",
+      "subtopics": [
+        {
+          "id": "r6.1.sub.method",
+          "label": "A method for the answer",
+          "details": "A design question has no single correct answer. The interviewer wants to see how you decide. Use the same seven steps each time:\n\n1. **Requirements:** what must the system do, and what can you leave out? Ask how old the data can be, and what a loss means.\n2. **Numbers:** users, reads and writes each second, size of one item.\n3. **Data model:** the source of truth, the Redis keys, the data types and the TTLs.\n4. **Commands:** one line for each user action. Say which steps must be atomic.\n5. **Failure cases:** Redis is slow, empty, full, or fails over.\n6. **Scaling:** which limit comes first: memory, CPU, network or one hot key?\n7. **What you give up:** for example exact counts, new data, or money.\n\nStart with the simplest design that meets the numbers. Add a cluster or a queue only when a number or a failure case needs it."
+        },
+        {
+          "id": "r6.1.sub.estimates",
+          "label": "Memory and traffic estimates",
+          "details": "Two calculations are usually sufficient.\n\n**Traffic:** `users × actions each day / 86,400` gives the average for each second. Multiply it by a peak factor. We use 5 here, which is an assumption.\n\n**Memory:** `number of items × bytes for each item × number of copies`. Bytes for each item include the key and the overhead of Redis, not only your data.\n\nWe measured these values with Redis 8.12.2, with one million items each:\n\n- counter with a TTL, `rl:user:10000001`: 76 bytes\n- short URL with a target of 100 characters: 180 bytes\n- session hash, with an ID of 32 characters and 5 small fields: 188 bytes\n- sorted set entry `player:500000`: 30 bytes\n\nThese are favourable numbers. The hash tables double in size when they are full. With 1.1 million counters, we measured 105 bytes for each. Thus add a reserve to each estimate.\n\n**Throughput:** in our tests on one laptop, one server did about 50,000 commands each second with 50 clients. With pipelines of 50 commands, two test runs gave about 530,000 and more than 1 million. These are examples, not limits of Redis. Measure on your hardware (topic R5.6).\n\nPlan for free space. Leave memory for a fork (topic R5.1), and CPU for the time after a failover."
+        },
+        {
+          "id": "r6.1.sub.feed",
+          "label": "Feed cache",
+          "details": "A **feed** shows the new posts of all accounts that a user follows. The posts are in a database. Redis holds only post IDs.\n\n- **Fan-out on write:** a worker adds the ID to the feed of each follower. A read is one command.\n- **Fan-out on read:** the feed is built when the user opens it, from the posts of each followed account.\n- **Hybrid:** use fan-out on write for normal accounts. Merge the posts of **celebrities**, accounts with very many followers, at read time.\n\n**Keys:** `feed:<user>` is a sorted set with the time as the score. IDs above 2^53 are not exact as a score.\n\n1. Add: `ZADD feed:7 <ms> <post>`, then `ZREMRANGEBYRANK feed:7 0 -801` keeps 800.\n2. Next page: `ZRANGE feed:7 <last ms> -inf BYSCORE REV LIMIT 0 20`. Remove the posts that the reader already has. With `(<last ms>`, you lose other posts of the same millisecond.\n\nA capped list (`LPUSH`, `LTRIM`) needs about a quarter of the memory. But a repeated job adds the ID two times.\n\n**Failure:** a lost feed is not a lost post. Build it again from the database. **Limits:** deleted posts stay in the feeds, so filter them when you load the posts. Twitter kept feeds only for users who were active in the last 30 days (2013, High Scalability notes below)."
+        },
+        {
+          "id": "r6.1.sub.limiter",
+          "label": "Rate limiter",
+          "details": "Topic R4.2 has the algorithms. The design question asks about **many servers**: several gateways and several Redis nodes.\n\n**Keys:** `rl:{<user>}:<rule>`. The hash tag keeps all rules of one user in one slot, so one script can check them together.\n\n**Command:** `INCREX rl:{7}:minute UBOUND 100 EX 60 ENX`, or a script for a token bucket.\n\n**Numbers (our assumption):** 1 million checks each second. If one primary does 100,000 and you plan for 60% load, you need 1,000,000 / 60,000 = 17 primaries, plus replicas. The memory is small: 10 million users × 76 bytes = 760 MB, so plan 1 GB.\n\n- **A global limit is one hot key.** More nodes do not help. Give each gateway a **lease**, a number of permits that it takes in advance: `INCREX rl:global BYINT 100 UBOUND 100000 EX 1 ENX`.\n- **The cost of a lease:** a gateway can keep permits that it does not use, so the limit is less exact. Permits end with their window. A gateway that gets an increment of 0 waits for the next window, and does not ask again for each request.\n- **Failure:** decide between fail open and fail closed for each rule, and set a short timeout.\n- **Failover:** the last counts can be lost. Some users get a few more requests."
+        },
+        {
+          "id": "r6.1.sub.leaderboard",
+          "label": "Leaderboard",
+          "details": "Topic R4.4 has the commands for the top, the rank, the neighbours and the ties. Here you must defend the size.\n\n**Keys:** `board:{<game>}:<week>`, one sorted set for each time window, with a TTL. The database keeps the results of each match.\n\n**Numbers (our assumptions):** 50 million players × 30 bytes = 1.5 GB. 10 million active players × 10 matches a day / 86,400 = 1,160 updates each second. With the peak factor 5, it is 5,800. Thus one primary with a replica is sufficient.\n\n- **Too many updates or too much memory:** divide the players over N sorted sets by a hash of the ID. The rank is 1 plus the number of higher scores, which is the sum of `ZCOUNT` over all N. The top 100 needs the top 100 of each part.\n- **A cheaper answer:** exact ranks for the best 100,000 players, and a percentage for the others.\n- **Failure:** after a failover, the last points can be missing. Calculate the board again from the match results.\n- **Security:** only the game server sends scores, never the client."
+        },
+        {
+          "id": "r6.1.sub.sessions",
+          "label": "Session store",
+          "details": "Topic R4.4 explains expiry, session fixation and logout. In a design question, say first what a loss means: the users must log in again. This is unpleasant, but it is not a loss of money.\n\n**Keys:** `session:<random id>` as a hash with a TTL, and `user:<id>:sessions` as a set for \"log out all devices\".\n\n**Numbers (our assumptions):** a session ends after 30 days without a request. 10 million monthly users × 2 devices = 20 million sessions.\n\n- Sessions: 20 million × 188 bytes = 3.8 GB.\n- Sets with 2 session IDs: 10 million × 156 bytes (measured) = 1.6 GB.\n- Together 5.4 GB, and 10.8 GB with one replica.\n- 5 million daily users × 100 requests / 86,400 = 5,800 reads each second. The peak is 29,000. Do not renew the TTL on each read, because each renewal is a write.\n\n- **High availability:** use a replica and Sentinel, or a cluster. A failover can lose the newest logins. It can also bring back a session that the user just deleted.\n- **Own server:** use `noeviction` and an alert. A cache on the same server can evict sessions or fill the memory.\n- **All sessions lost:** millions of users log in at the same time. Limit the login rate, because password checks need much CPU.\n- **Security:** use TLS and an ACL user, and keep no passwords in the session.\n- **Important actions:** ask for the password again before a payment. Do not trust only the session.\n- **Cluster:** the session keys and the set of the user are in different slots. Delete them with separate commands, and use a session version (topic R4.4)."
+        },
+        {
+          "id": "r6.1.sub.others",
+          "label": "Shortener, queue and trending",
+          "details": "**URL shortener:** the database holds the links, and Redis is a cache-aside layer (topic R4.1). `SET url:aZ3kP9x <target> EX 86400` needs about 180 bytes, so 100 million hot links need 18 GB. Also cache \"not found\" for a short time. If you make IDs with `INCR`, a failover can set the counter back. A unique index in the database must refuse a repeated code.\n\n**Job queue:** use a stream with a consumer group or a library, plus a sorted set for delayed jobs (topic R4.5). Say that jobs can run two times, so they must be idempotent. Choose `noeviction` and the AOF.\n\n**Trending:** count in one sorted set for each hour: `ZINCRBY trend:<hour> 1 <tag>`. `ZUNION` with `WEIGHTS` adds the hours, and old hours count less. Save the result for one minute, because each user sees the same list. With very many different items, `TOPK.ADD` keeps an approximate top list in a fixed amount of memory."
+        },
+        {
+          "id": "r6.1.sub.presence",
+          "label": "Presence",
+          "details": "**Presence** answers \"who is online?\". The app sends a **heartbeat**, a small signal, for example each 30 seconds. A user is online if the last heartbeat is not older than 60 seconds.\n\n- **One sorted set:** `ZADD online <time> <user>`. `ZCOUNT online <now - 60> +inf` counts the online users, and `ZREMRANGEBYSCORE` removes the old ones. It is easy to list users, but it is one key on one node.\n- **One key for each user:** `SET online:<user> 1 EX 60`. The key disappears by itself, and the keys spread over a cluster. For a list of friends, send one `GET` for each friend in a pipeline. There is no cheap way to count all users.\n\n**Numbers (our assumption):** 1 million online users / 30 seconds = 33,000 writes each second. This is a large part of what one server did in our test. Send the heartbeats in pipelines, or divide the users over several keys.\n\n**Failure:** the data needs no persistence. After a restart, the next heartbeats fill it again in 30 seconds. Until then, all users look offline, so do not send \"went offline\" messages after a restart."
+        },
+        {
+          "id": "r6.1.sub.not-redis",
+          "label": "When Redis is the wrong answer",
+          "details": "A good candidate also says no. Redis is a weak choice when:\n\n- **A lost write is not acceptable.** Payments and stock need a database with transactions. A failover of Redis can lose writes that got an `OK` (topic R5.3).\n- **The data is large, and users read only a small part.** Redis Open Source keeps all keys in memory. Thus a cold gigabyte costs as much as a hot one.\n- **You need new questions each week.** A relational database can combine tables. In Redis, you plan the keys for known questions.\n- **You need long history or many readers with replay.** Use Kafka for this.\n- **The database is already fast enough.** An index can solve the problem without a second copy of the data.\n\nIn January 2017, GitHub reported that it moved its persistent data from Redis to MySQL. It kept Redis as a cache. The blog below gives the reasons."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r6.1.link.hi-delivery",
+            "title": "System Design Delivery Framework",
+            "url": "https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery",
+            "source": "Hello Interview",
+            "type": "tutorial",
+            "date": "2024-07-07",
+            "visual": "",
+            "about": "The steps of a design interview with a time for each step: requirements, entities, API, high-level design, deep dives. It recommends calculations only when the result changes the design. It has no Redis content. The page is free, but some other lessons of the course need a payment.",
+            "covers": [
+              "A method for the answer"
+            ]
+          },
+          {
+            "id": "r6.1.link.primer",
+            "title": "The System Design Primer",
+            "url": "https://github.com/donnemartin/system-design-primer",
+            "source": "GitHub (donnemartin)",
+            "type": "repo",
+            "date": "no date (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "A large free collection. Read \"How to approach a system design interview question\", and in the appendix the tables with powers of two and latency numbers. The Redis part is only a short comparison with Memcached. Many external links in it are old.",
+            "covers": [
+              "A method for the answer",
+              "Memory and traffic estimates"
+            ]
+          },
+          {
+            "id": "r6.1.link.hi-redis",
+            "title": "Redis (system design deep dive)",
+            "url": "https://www.hellointerview.com/learn/system-design/deep-dives/redis",
+            "source": "Hello Interview",
+            "type": "article",
+            "date": "2024-02-09 (updated 2026-06-11)",
+            "visual": "diagram",
+            "about": "What an interviewer wants to hear about Redis: cluster, replicas, cache, locks, leaderboards, rate limits, streams, Pub/Sub and hot keys. It says why Redis is usually not the source of truth. It gives no memory calculation.",
+            "covers": [
+              "Rate limiter",
+              "Leaderboard",
+              "Shortener, queue and trending",
+              "When Redis is the wrong answer"
+            ]
+          },
+          {
+            "id": "r6.1.link.space-feed",
+            "title": "Twitter News Feed System Design Interview: Fan-Out, Celebrities, and the Hybrid Fix",
+            "url": "https://spacecomplexity.ai/blog/twitter-news-feed-system-design-interview",
+            "source": "SpaceComplexity",
+            "type": "article",
+            "date": "2026-05-27",
+            "visual": "diagram",
+            "about": "The clearest free diagrams that we found of fan-out on write and of the hybrid design, with an estimate. The limit of 50,000 followers is a choice of the author. It uses the post ID as the score, which is not exact for IDs above 2^53.",
+            "covers": [
+              "Feed cache",
+              "Memory and traffic estimates"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r6.1.link.bbg-feed",
+            "title": "Design a News Feed System",
+            "url": "https://bytebytego.com/courses/system-design-interview/design-a-news-feed-system",
+            "source": "ByteByteGo",
+            "type": "course",
+            "date": "no date (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "A complete chapter with diagrams of both paths, the fan-out service with its queue, and five cache layers. It recommends the hybrid design. It has no Redis commands and no memory calculation. We could read this chapter without an account.",
+            "covers": [
+              "Feed cache",
+              "A method for the answer"
+            ]
+          },
+          {
+            "id": "r6.1.link.hi-limiter",
+            "title": "Design a Distributed Rate Limiter",
+            "url": "https://www.hellointerview.com/learn/system-design/problem-breakdowns/distributed-rate-limiter",
+            "source": "Hello Interview",
+            "type": "article",
+            "date": "2025-07-31",
+            "visual": "diagram",
+            "about": "A full answer for 1 million requests each second: token bucket in a Lua script, shards by user, replicas, fail open or fail closed. It chooses fail closed for a social network and gives the reason. It treats hot keys of large clients. It does not use `INCREX`.",
+            "covers": [
+              "Rate limiter"
+            ]
+          },
+          {
+            "id": "r6.1.link.bbg-board",
+            "title": "Real-time Gaming Leaderboard",
+            "url": "https://bytebytego.com/courses/system-design-interview/real-time-gaming-leaderboard",
+            "source": "ByteByteGo",
+            "type": "course",
+            "date": "no date (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "A chapter from the requirements to shards: SQL compared with a sorted set, neighbours, estimates, fixed ranges compared with a hash. It assumes 26 bytes for each player without the overhead of Redis. It describes a skip list, but Redis 8.12 uses a B+ tree.",
+            "covers": [
+              "Leaderboard",
+              "Memory and traffic estimates"
+            ]
+          },
+          {
+            "id": "r6.1.link.chirag-session",
+            "title": "Design a Distributed Session Store",
+            "url": "https://chiraghasija.cc/posts/design-distributed-session-store-system-design/",
+            "source": "Chirag Hasija (personal blog)",
+            "type": "article",
+            "date": "2026-12-09",
+            "visual": "",
+            "about": "A long design for 2 billion sessions in several data centres. It has local copies, fewer TTL renewals, and a logout that reaches all regions in seconds. The numbers are assumptions of the author. Cookie security is not a subject.",
+            "covers": [
+              "Session store"
+            ]
+          },
+          {
+            "id": "r6.1.link.hi-bitly",
+            "title": "Design a URL Shortener Like Bitly",
+            "url": "https://www.hellointerview.com/learn/system-design/problem-breakdowns/bitly",
+            "source": "Hello Interview",
+            "type": "article",
+            "date": "2024-07-25 (updated 2026-02-14)",
+            "visual": "diagram",
+            "about": "A full answer for the shortener: short codes from a Redis counter with batches, a cache for redirects, 301 compared with 302. It calculates requests, but not the memory of the cache in Redis.",
+            "covers": [
+              "Shortener, queue and trending"
+            ]
+          },
+          {
+            "id": "r6.1.link.oneuptime-presence",
+            "title": "How to Implement Presence Detection with Redis",
+            "url": "https://oneuptime.com/blog/post/2026-01-21-redis-presence-detection/view",
+            "source": "OneUptime",
+            "type": "tutorial",
+            "date": "2026-01-21",
+            "visual": "",
+            "about": "Python code for presence with keys that expire, a sorted set for the last activity, rooms, typing indicators and several devices. It has no estimate for large numbers of users.",
+            "covers": [
+              "Presence"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r6.1.link.hs-twitter",
+            "title": "The Architecture Twitter Uses to Deal with 150M Active Users, 300K QPS, a 22 MB/S Firehose, and Send Tweets in Under 5 Seconds",
+            "url": "https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/",
+            "source": "High Scalability",
+            "type": "article",
+            "date": "2013-07-08",
+            "visual": "",
+            "about": "Notes from a talk by Raffi Krikorian of Twitter. It has real numbers: 800 entries for each timeline, 3 copies, 30 billion deliveries a day, and celebrities that are merged at read time. The system is from 2013, and the page has no diagram of it.",
+            "covers": [
+              "Feed cache",
+              "Memory and traffic estimates"
+            ]
+          },
+          {
+            "id": "r6.1.link.hs-twitter-redis",
+            "title": "How Twitter Uses Redis to Scale - 105TB RAM, 39MM QPS, 10,000+ Instances",
+            "url": "https://highscalability.com/how-twitter-uses-redis-to-scale-105tb-ram-39mm-qps-10000-ins/",
+            "source": "High Scalability",
+            "type": "article",
+            "date": "2014-09-08",
+            "visual": "",
+            "about": "Notes from a talk by Yao Yue of Twitter: why a timeline fits Redis better than Memcached, and how the list encoding decides the memory. Twitter used its own version of Redis 2.4. Redis lists have changed since then.",
+            "covers": [
+              "Feed cache"
+            ]
+          },
+          {
+            "id": "r6.1.link.hi-topk",
+            "title": "Design YouTube Top K",
+            "url": "https://www.hellointerview.com/learn/system-design/problem-breakdowns/top-k",
+            "source": "Hello Interview",
+            "type": "article",
+            "date": "2024-07-21 (updated 2025-10-08)",
+            "visual": "diagram",
+            "about": "The difficult form of a trending list: exact top videos for an hour, a day and a month. It compares database counters, stream processing and a sketch with a Redis sorted set. It goes far past Redis.",
+            "covers": [
+              "Shortener, queue and trending"
+            ]
+          }
+        ],
+        "more": [
+          {
+            "id": "r6.1.link.saikat-presence",
+            "title": "How I Built a Real-Time Presence System in Go",
+            "url": "https://blog.saikat.in/beyond-the-green-dot-engineering-online-presence-using-golang",
+            "source": "Saikat (personal blog)",
+            "type": "article",
+            "date": "2026-05-11",
+            "visual": "",
+            "about": "A personal project with one sorted set, a heartbeat each 15 seconds and a job that finds users who left. It shows honestly which first designs failed, for example keyspace notifications. It is not a production report.",
+            "covers": [
+              "Presence"
+            ]
+          }
+        ],
+        "notRecommended": []
+      },
+      "blogs": [
+        {
+          "id": "r6.1.blog.github-feeds",
+          "title": "Moving persistent data out of Redis",
+          "url": "https://blog.github.com/engineering/infrastructure/moving-persistent-data-out-of-redis/",
+          "company": "GitHub",
+          "source": "GitHub Blog",
+          "date": "2017-01-10",
+          "problem": "GitHub wrote the ID of each event to the Redis feed of each user who could see it. More than 350 million writes a day went to all these feeds. The organization feeds caused 67% of them. An organization with 100 events a day and 1,000 members could need 100,000 writes.",
+          "change": "For the organization feed, GitHub changed from fan-out on write to fan-out on read. It wrote each event to one key for the organization. At read time, it removed the events that the user may not see. Later, GitHub moved the feeds to MySQL.",
+          "result": "The post reports a 65% reduction of the write operations \"for this feature\". It seems to count all feeds: the next step removed 30% of the remaining writes, or about 11% overall. After both steps, GitHub wrote fewer than 1,500 keys each second for 98% of the time. The spikes were below 2,100.",
+          "covers": [
+            "Feed cache",
+            "When Redis is the wrong answer"
+          ]
+        }
+      ],
+      "choose": {
+        "when": [
+          {
+            "text": "**Fan-out on write: users read much more often than they post.**",
+            "why": "You do the work one time for each post, and each of the many reads is one command."
+          },
+          {
+            "text": "**Fan-out on write: most accounts have few followers.**",
+            "why": "200 followers mean 200 small inserts. A worker can send them in one pipeline for each server."
+          },
+          {
+            "text": "**Fan-out on write: the feed must open fast, also for users who follow 2,000 accounts.**",
+            "why": "The time of the read does not depend on the number of followed accounts."
+          },
+          {
+            "text": "**Fan-out on write: a delay of some seconds is acceptable.**",
+            "why": "A queue and workers do the inserts after the author got an answer."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "**Fan-out on write for accounts with millions of followers.**",
+            "why": "One post makes millions of inserts. Twitter reported up to 5 minutes for the slowest deliveries in 2013."
+          },
+          {
+            "text": "**Fan-out on write for users who never come back.**",
+            "why": "You pay memory and writes for feeds that nobody reads. Build such a feed again at the next login."
+          },
+          {
+            "text": "**Fan-out on write if the right to see a post changes often.**",
+            "why": "The ID is already in many feeds. A check at read time is then necessary in each case."
+          },
+          {
+            "text": "**Fan-out on write if members of one group see almost the same feed.**",
+            "why": "One key for the group is much smaller. GitHub reported 65% fewer writes after this change."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "Fan-out on write",
+            "chooseWhen": "Reads are frequent, and the number of followers has a limit, for example in a company network.",
+            "avoidWhen": "Some accounts have millions of followers."
+          },
+          {
+            "option": "Fan-out on read",
+            "chooseWhen": "Users follow few accounts, posts are frequent, or users read rarely.",
+            "avoidWhen": "A user follows thousands of accounts, and the feed must open in milliseconds."
+          },
+          {
+            "option": "Hybrid",
+            "chooseWhen": "Most accounts are small, but some are very large. This is the usual answer for a public network.",
+            "avoidWhen": "The system is small. Two paths mean two sources of errors."
+          },
+          {
+            "option": "No feed cache, only a database query",
+            "chooseWhen": "You have some thousands of users, and an index gives the feed fast enough.",
+            "avoidWhen": "The query load on the database grows with each new follow."
+          }
+        ]
+      },
+      "concerns": [],
+      "questions": [
+        {
+          "id": "r6.1.q.shortener",
+          "q": "Design the read path of a URL shortener with 100 million redirects each day.",
+          "a": "- **Numbers:** 100 million / 86,400 = 1,160 each second. With a peak factor of 5, it is 5,800. One Redis server can normally do this, but measure it.\n- **Data model:** the database is the source of truth. The cache key is `url:<code>`, and the value is the target.\n- **Read:** `GET`. On a miss, read the database, then `SET ... EX 86400`. Let one request load a popular link. Save \"not found\" for 60 seconds, so that random codes do not reach the database.\n- **Memory (assumed):** 10 million hot links × 180 bytes = 1.8 GB. Use `allkeys-lfu`, because a few links get most clicks.\n- **Failure:** if Redis stops, the database gets 5,800 reads each second. Test that it can take them, or limit the traffic.\n- **Give up:** a changed target can stay old until the TTL ends, unless the write deletes the key."
+        },
+        {
+          "id": "r6.1.q.session",
+          "q": "Design a session store for 5 million daily users. What happens when Redis fails?",
+          "a": "- **Requirements (assumed):** each app server knows the user, logout on all devices, end after 30 days without a request, and a fixed maximum age.\n- **Data model:** a hash `session:<id>` with a TTL, and a set of session IDs for each user.\n- **Numbers:** 10 million monthly users × 2 devices = 20 million sessions. With 188 bytes each, and 1.6 GB for the sets, it is 5.4 GB for each copy. With 100 requests a day and a peak factor of 5, it is 29,000 reads each second.\n- **Security:** random IDs of at least 128 bits, and a new ID after the login. The cookie has `HttpOnly`, `Secure` and `SameSite`. Use TLS to Redis.\n- **Failure of the primary:** a replica takes over. Requests fail for some seconds, and the newest logins can be lost.\n- **Loss of all data:** all users must log in again. Limit the login rate. Persistence makes this case less probable.\n- **Give up:** a logout just before a failover can come back. For important actions, check a session version in the database."
+        },
+        {
+          "id": "r6.1.q.leaderboard",
+          "q": "Design a weekly leaderboard for 50 million players, with the own rank, the neighbours and fair ties.",
+          "a": "- **Data model:** one sorted set for each week, `board:{game}:<week>`, and all match results in the database.\n- **Commands:** `ZADD ... GT` for the best score, `ZREVRANK` plus 1 for the rank, and `ZRANGE ... REV` around the rank for the neighbours.\n- **Ties:** put the remaining time of the week into the score, so that the first player wins (topic R4.4). Keep the score below 2^53.\n- **Numbers (assumed):** 50 million × 30 bytes = 1.5 GB. With 10 million active players and 10 matches a day, the peak is about 6,000 updates each second. One primary and a replica are sufficient.\n- **Reads:** cache the top 100 for one second, because it is equal for all users.\n- **Growth:** divide the players over N keys by a hash. The rank is then the sum of `ZCOUNT` for the higher scores, plus 1.\n- **Failure:** calculate the board again from the match results. This is why they are not only in Redis."
+        },
+        {
+          "id": "r6.1.q.limiter",
+          "q": "Design a rate limiter for an API with 50 gateways and 1 million requests each second.",
+          "a": "- **Rules:** 100 requests each minute for each user, and a limit for the full API.\n- **User rule:** one key for each user and one atomic command. The users spread over the slots of a cluster.\n- **Size:** with 100,000 checks for each primary at 60% load, it is 17 primaries. This is an assumption, so measure it.\n- **Global rule:** one key would get all the traffic. Each gateway takes permits in blocks of 100, and counts them locally. After a refusal, it waits for the next window.\n- **Latency:** put Redis in the same region. Use a connection pool and a timeout of a few milliseconds.\n- **Failure:** accept normal API calls with a local limit, but reject login attempts.\n- **Give up:** the global limit is not exact, and a failover can lose the last counts."
+        },
+        {
+          "id": "r6.1.q.feed",
+          "q": "Design the home feed of a social network with 10 million active users.",
+          "a": "- **Numbers (assumed):** 5 million posts a day × 200 followers = 1 billion inserts. This is 11,600 each second, and 58,000 at the peak.\n- **Data model:** posts in the database, and IDs in `feed:<user>`, with a maximum of 800.\n- **Memory:** a list with 800 IDs needs about 8 KB, so 10 million feeds need 80 GB. A sorted set needs about 30 KB, so 300 GB. Add one replica for each.\n- **Write:** save the post, add a job, and let workers insert the ID in pipelines.\n- **Read:** get 20 IDs, load the posts from a cache, and remove deleted posts.\n- **Celebrities:** do not insert their posts. Merge them at read time.\n- **Scaling:** the keys spread well over a cluster, because each user has one key.\n- **Failure:** build a lost feed from the database at the next visit, and limit how many you build at once."
+        },
+        {
+          "id": "r6.1.q.celebrity",
+          "q": "In your feed design, an account with 30 million followers posts. What goes wrong, and what do you change?",
+          "a": "One post makes 30 million inserts. If your workers do 500,000 inserts each second (assumed), this takes one minute, and the jobs of all other authors wait. Followers also see the post at different times.\n\n1. Set a limit, for example 50,000 followers. Above it, do not fan out. The number depends on your worker capacity.\n2. Keep the last posts of such an account in `posts:<author>`.\n3. At read time, merge them with the feed of the user. With sorted sets, one server can do it with `ZUNION ... AGGREGATE MAX`. The default `SUM` adds the times of a post that is in both keys. In a cluster, the keys are in different slots, so the application merges them.\n4. `posts:<author>` is now a hot key. Keep a copy in the application for some seconds.\n\nA Twitter engineer described the same change in a talk in 2013. The High Scalability notes say that it saved tens of percent of the computing resources."
+        },
+        {
+          "id": "r6.1.q.trending",
+          "q": "Show the 10 most used hashtags of the last hours. New trends must rise quickly.",
+          "a": "- **Data model:** one sorted set for each 10 minutes: `trend:<bucket>`, with a TTL of some hours.\n- **Write:** `ZINCRBY trend:<bucket> 1 <tag>`. At high traffic, count in each app server for one second and send the sums.\n- **Read:** a job runs each minute. It uses `ZUNIONSTORE` with smaller `WEIGHTS` for old buckets, and it saves the top 10. Users read only this small key.\n- **Why weights:** a plain sum shows the tag that was large hours ago.\n- **Many different tags:** delete the low ranks of old buckets, or use `TOPK.ADD` or a Count-Min sketch. The result is then approximate.\n- **Cluster:** `ZUNIONSTORE` needs all buckets in one slot, so use a common hash tag. This also puts the load on one node.\n- **Failure:** a loss empties the list for a short time. This is acceptable here."
+        },
+        {
+          "id": "r6.1.q.wallet",
+          "q": "An interviewer proposes Redis as the only database for user wallets, because it is fast. What goes wrong, and what do you answer?",
+          "a": "A wallet must not lose a confirmed payment.\n\n- **Failover:** replication is asynchronous. A payment with an `OK` can be missing on the new primary.\n- **Crash:** with `appendfsync everysec`, about one second of writes can be lost. With `always`, each write waits for the disk, and the failover problem stays.\n- **Rules:** Redis has no foreign keys and no transactions with a rollback. A bug in the code can make a negative balance.\n- **Questions:** reports and audits need queries that you did not plan.\n\nMy answer: PostgreSQL holds the balance and a list of all bookings. Redis can cache the balance for display, limit the request rate, and store idempotency keys for a fast first check. The database makes the decision for each payment. In 2013, Twilio had balances in Redis, and topic R6.2 shows what happened."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r6.1.pr.feed",
+          "task": "Build a small feed with a job that runs two times, and with a celebrity.\n\n1. Run `docker run -d --name feed redis:8.12.2`. Wait 2 seconds. Open `docker exec -it feed redis-cli`.\n2. Ana has three followers: run `SADD followers:ana ben cy dee`.\n3. Ana writes the posts 101 to 107. Each feed keeps the last 5 posts:\n\n`EVAL \"for p=101,107 do for _,f in ipairs(redis.call('SMEMBERS',KEYS[1])) do redis.call('ZADD','feed:'..f,p,p) redis.call('ZREMRANGEBYRANK','feed:'..f,0,-6) end end return redis.call('ZCARD','feed:ben')\" 1 followers:ana`\n\n4. The job runs again after a crash: do step 3 again. Run `ZRANGE feed:ben 0 -1 REV`.\n5. Zoe is a celebrity, so her posts stay in one key: `ZADD posts:zoe 100 100 108 108`.\n6. Ben also follows Zoe. Merge at read time: `ZUNION 2 feed:ben posts:zoe`.\n7. Compare with a list: run `LPUSH list:ben 107` two times, and then `LRANGE list:ben 0 -1`.\n8. Leave with `exit`, and clean up with `docker rm -f feed`.\n\nThe script builds key names, so it works only on one server and not in a cluster.",
+          "check": "Steps 3 and 4 both print `(integer) 5`. The feed is `107` to `103`, with no duplicates. Step 6 prints seven IDs in rising order, from `100` to `108`. The newest post is the last one. In step 7, the list contains `107` two times, so a list needs its own protection against a repeated job."
+        },
+        {
+          "id": "r6.1.pr.feed-memory",
+          "task": "Estimate the memory of a feed with 800 post IDs, and then measure it.\n\n1. Write down your estimate for a list and for a sorted set. One ID is a number of 8 bytes.\n2. Run `docker run -d --name size redis:8.12.2`. Wait 2 seconds. Open `docker exec -it size redis-cli`.\n3. Add 800 long IDs to a list and to a sorted set:\n\n`EVAL \"for i=1,800 do local id=string.format('%.0f',1900000000000000000+i*4194304) redis.call('LPUSH',KEYS[1],id) redis.call('ZADD',KEYS[2],i,id) end return redis.call('LLEN',KEYS[1])\" 2 list zset`\n\n4. Run `MEMORY USAGE list SAMPLES 0` and `MEMORY USAGE zset SAMPLES 0`. The value 0 measures all elements.\n5. Multiply both results by 10 million users and by 2 copies.\n6. Leave with `exit`, and clean up with `docker rm -f size`.",
+          "check": "The IDs alone are 800 × 8 = 6,400 bytes. The list needs about 8,030 bytes, and the sorted set about 29,800 bytes. For 10 million users with 2 copies, this is about 160 GB compared with about 600 GB. The choice of the type is thus a cost decision."
+        },
+        {
+          "id": "r6.1.pr.board-memory",
+          "task": "Check the estimate of 30 bytes for each player with a real board.\n\n1. Estimate the memory for 1 million players with names such as `player:500000`.\n2. Run `docker run -d --name board redis:8.12.2`. Wait 2 seconds. Open `docker exec -it board redis-cli`.\n3. Run `INFO memory`, and write down `used_memory`.\n4. Add the players. This blocks the server for some seconds:\n\n`EVAL \"for i=1,1000000 do redis.call('ZADD',KEYS[1],(i*7919)%1000003,'player:'..i) end return redis.call('ZCARD',KEYS[1])\" 1 lb`\n\n5. Run `INFO memory` again. Divide the difference by 1 million.\n6. Run `ZREVRANK lb player:500000 WITHSCORE`.\n7. Show two neighbours on each side: `ZRANGE lb 511875 511879 REV WITHSCORES`.\n8. Leave with `exit`, and clean up with `docker rm -f board`.",
+          "check": "The memory grows by about 30 MB, so one player needs about 30 bytes. Step 6 prints the rank `511877` and the score `488123`. The rank starts at 0, so this is place 511,878. Step 7 prints five players, and `player:500000` is in the middle. For 50 million players, calculate 1.5 GB for each copy."
+        },
+        {
+          "id": "r6.1.pr.presence",
+          "task": "Build \"who is online\" with a limit of 5 seconds.\n\n1. Run `docker run -d --name live redis:8.12.2`. Wait 2 seconds. Open `docker exec -it live redis-cli`.\n2. Ana sends a heartbeat with the time of the server:\n\n`EVAL \"return redis.call('ZADD',KEYS[1],redis.call('TIME')[1],ARGV[1])\" 1 online ana`\n\n3. Do step 2 again with `ben` in the place of `ana`. Wait 6 seconds.\n4. Only Ana sends a second heartbeat: do step 2 again.\n5. Remove the old users, and list the others:\n\n`EVAL \"redis.call('ZREMRANGEBYSCORE',KEYS[1],'-inf',redis.call('TIME')[1]-5) return redis.call('ZRANGE',KEYS[1],0,-1)\" 1 online`\n\n6. Leave with `exit`, and clean up with `docker rm -f live`.",
+          "check": "The first heartbeats print `(integer) 1`, because the users are new. The second one of Ana prints `(integer) 0`, because it only changes the score. Step 5 prints only `ana`. No TTL is necessary, but a job must remove the old users."
+        },
+        {
+          "id": "r6.1.pr.trending",
+          "task": "See why a trending list needs weights.\n\n1. Run `docker run -d --name trend redis:8.12.2`. Wait 2 seconds. Open `docker exec -it trend redis-cli`.\n2. Add the counts of three hours:\n\n`ZADD t:10 100 tea`\n`ZADD t:11 10 tea 20 jazz`\n`ZADD t:12 30 jazz 25 ski`\n\n3. Before you continue, calculate both results by hand.\n4. Add the hours without weights: `ZUNION 3 t:12 t:11 t:10 WITHSCORES`.\n5. Each older hour counts half: `ZUNION 3 t:12 t:11 t:10 WEIGHTS 1 0.5 0.25 WITHSCORES`.\n6. Leave with `exit`, and clean up with `docker rm -f trend`.",
+          "check": "The results are in rising order, so the winner is the last one. Without weights, `tea` wins with 110, although nobody used it in the last hour. With weights, `jazz` wins with 40, then `tea` with 30 and `ski` with 25."
+        }
+      ]
+    },
+    {
+      "id": "r6.2",
+      "title": "Failure stories",
+      "before": [
+        "r5.1",
+        "r5.3",
+        "r5.7"
+      ],
+      "plain": "A failure story is like the report after a plane incident. It does not look for a guilty person, but for the chain of small errors. In most of these stories, Redis worked as designed, and the system around it was not ready.",
+      "subtopics": [
+        {
+          "id": "r6.2.sub.lost-data",
+          "label": "Lost data after a restart",
+          "details": "**Twilio, 18 July 2013.** The billing system kept account balances in one Redis primary with several replicas.\n\n1. A network failure disconnected all replicas. They came back together, and each one asked for a full sync.\n2. About one hour later, the load on the primary was so high that services failed. The engineers restarted the primary.\n3. It read a wrong configuration file. It looked for an AOF that did not exist, and not for the snapshot. All balances were gone.\n4. The same file made the server a replica of itself, so it was read-only.\n5. The balance was zero, and nobody could change it. For customers with automatic recharge, the system charged the credit card again and again.\n\nThe incident affected 1.4% of the customers. Twilio restored the balances from a second record in a relational database.\n\n**Lessons:** a restart is a risk, so check which file the server will load (topic R5.1). Promote a replica, and do not restart a busy primary. If a balance is missing, stop. Do not read it as zero. Partial sync did not exist then. It came with Redis 2.8."
+        },
+        {
+          "id": "r6.2.sub.cache-overload",
+          "label": "Cache failure and overload",
+          "details": "**Coinbase, 29 January 2021.** The API had an outage from 4:25 to 9:31 PST. The chain started outside Redis:\n\n1. One Memcached node restarted. Memcached was the cache in front of a Redis cluster with exchange rates.\n2. The misses went to Redis at the same moment. The clients opened 50 times more connections.\n3. The CPU of Redis reached 100%, and calls failed after the timeout of 1 second.\n4. The failed calls could not fill Memcached again. Thus the load stayed high, also after the first cause was gone.\n\nA failover did not help. A new, much larger cluster ended the outage.\n\n**Kenna Security** is a second-hand story. An engineer of Kenna told it to the author of a [Honeybadger post](https://www.honeybadger.io/blog/safeguarding-redis/) of 2019, without a date or numbers. An engineer emptied the Redis cache with `FLUSHDB` after a code change. The reports had to come from Elasticsearch again, and its CPU was at the maximum on all nodes.\n\n**Lessons:** a cache protects the system behind it, so an empty cache is an overload. Use one loader for each key, a limit for the calls to the database, and old values during a failure (topic R4.1)."
+        },
+        {
+          "id": "r6.2.sub.failover",
+          "label": "Failover that does not work",
+          "details": "A replica and Sentinel help only if each part works on that day.\n\n- **GitLab, 5 January 2023:** one of three nodes for Sidekiq jobs was down for more than 30 days. An alert for this existed before, but the team removed it because it was too noisy. Then the host of the primary failed. There was no quorum, and thus no failover. The outage took 30 minutes, and about 4,000 merge requests did not work for some hours.\n- **Discord, 13 October 2017:** Google Cloud moved a primary to another host, and the failover worked. But some API servers did not handle it, because of a known bug. The team restarted all API servers. Later, other services also failed. Discord did not know the exact connection.\n- **[GitHub, 5 March 2026](https://blog.github.com/news-insights/company-news/addressing-githubs-recent-availability-issues-2/):** a failover worked as planned, but a hidden configuration error left the cluster without a writable primary. People had to repair it by hand.\n\n**Lessons:** test the failover with the real clients, and check that writes work after it. Send an alert when one node is missing, not only when the service is down (topic R5.3)."
+        },
+        {
+          "id": "r6.2.sub.full-memory",
+          "label": "Full memory and eviction",
+          "details": "A full Redis refuses writes, or it removes keys. Both can surprise the application.\n\n- **Heroku, 22 April 2020:** the Platform API wrote analytics data to a Redis server. The workers that empty it were too slow, and it became full. The API then returned errors for up to 31 minutes, although the analytics data was not important. The team turned these writes off.\n- **[GitLab, 12 May 2026](https://gitlab.com/gitlab-com/gl-infra/production/-/work_items/22103):** after an earlier incident, GitLab postponed audit event jobs. They filled all the memory of the Redis servers for Sidekiq. Several nodes failed, and the cluster lost its quorum. More than 12 million jobs waited.\n- **Terraform Enterprise** (an [IBM support page](https://www.ibm.com/support/pages/understanding-redis-eviction-behavior-sidekiq-and-terraform-enterprise-tfe), not one incident): with an eviction policy, a full Redis removes keys of the Sidekiq jobs. The application does not crash, but the job states can become wrong. IBM recommends `noeviction` and an alert for the memory.\n\n**Lessons:** separate caches from sessions and jobs, and choose the policy for each (topic R5.2). Give each queue a maximum. If optional data cannot be written, the request must still work."
+        },
+        {
+          "id": "r6.2.sub.slow-retries",
+          "label": "Slow commands and retry loops",
+          "details": "One thread runs the commands, so useless work stops useful work.\n\n- **Square, 16 March 2017:** the login service used `WATCH` transactions. After a conflict, it tried again up to 500 times, without a pause. The retries filled the capacity of Redis. Payments and logins failed for almost two hours. `SLOWLOG` and `MONITOR` showed the code path.\n- **CircleCI, 11 September 2024:** an internal test used too much memory in several services, and a large backlog followed. The report names slow scan commands, in a cycle that made itself worse, as the reason why Redis failed. The incident took more than 10 hours. Twice as many shards reduced the load.\n- **Figma, 6 and 7 June 2022:** Pub/Sub in a cluster-mode ElastiCache filled a buffer between the nodes. Moving this buffer in memory used 100% of the CPU. More nodes made it worse. AWS called it a bug, and Figma moved Pub/Sub to a server without cluster mode.\n\n**Lessons:** limit retries, and add a growing random pause. Before you add nodes, find the command that uses the CPU (topic R5.6)."
+        },
+        {
+          "id": "r6.2.sub.connections",
+          "label": "Too many connections",
+          "details": "Each connection costs memory, and the server has a limit, `maxclients`. There are two ways to reach it:\n\n- **A leak.** Transloadit, 3 September 2025: one internal endpoint did not close its Redis connections after certain errors. One customer used it very often. The servers reached their limit and refused the normal workers. Queues were slow from 12:00 to 21:24 UTC. The dashboards showed only the successful path, so they looked healthy. The next day, the team found a second leak.\n- **A storm.** Many clients connect at the same moment, or fewer nodes get all the clients. At Coinbase, the pools grew to 50 times their size. At [GitHub, on 25 July 2026](https://blog.github.com/news-insights/company-news/github-availability-report-july-2026/), failed Redis nodes sent their traffic to healthy ones, and many of these reached their connection limits. At the peak, 60% of the GitHub Actions runs failed.\n\n**Lessons:** set a maximum for each pool, and multiply it by the number of processes. Release a connection also after an error: return it to the pool or close it. Connect again with a random delay. Send an alert at 80% of `maxclients` (topic R5.7)."
+        },
+        {
+          "id": "r6.2.sub.client-bugs",
+          "label": "Client library bugs",
+          "details": "**OpenAI, 20 March 2023.** ChatGPT cached user data in a Redis Cluster, with the asynchronous client of redis-py.\n\n1. A connection carries requests and replies in the same order. It has no number that connects a reply to its request.\n2. The application cancelled a request after it was sent, but before the reply came.\n3. The connection went back to the pool with an unread reply inside.\n4. The next request on this connection got the old reply. In most cases this gave an error. But if the data type was correct, the user saw data of another user.\n\nA change of the server at 1 a.m. Pacific time caused many more cancelled requests. Some users saw titles of other chats. The bug possibly also showed payment data of 1.2% of the active ChatGPT Plus subscribers in a window of nine hours.\n\nThe bug is CVE-2023-28858. The first fix was not complete, so CVE-2023-28859 followed. Versions 4.4.4 and 4.5.4 have both fixes.\n\n**Lessons:** update the client library as carefully as the server. Close a connection after a cancelled or failed call. Store the user ID in the cached value, and compare it after the read. OpenAI added this check."
+        },
+        {
+          "id": "r6.2.sub.config",
+          "label": "Configuration and passwords",
+          "details": "A small change of the setup can stop all clients at once.\n\n- **[GitHub, 30 January 2023](https://blog.github.com/news-insights/company-news/github-availability-report-february-2023/):** the team turned on authentication for the Redis of the Container registry. The deployment file had a fixed connection string, so the clients could not log in. The alert came after 6 minutes, and the team reverted the change after 42 minutes.\n- **Heroku, 23 June 2014:** the plan was to change the passwords of four Redis servers one after the other. The written procedure was wrong, and all four changed together. Customers could not deploy from 18:14 to 19:43 UTC.\n- **[GitLab, 11 February 2021](https://gitlab.com/gitlab-com/gl-infra/production/-/work_items/3578):** a Terraform change shut down all three Redis nodes for Sidekiq. A setting permitted this stop. The nodes and Redis did not start automatically. The outage took 11 minutes.\n- **GitHub, 28 January 2016:** after a power failure, several Redis clusters were offline. The application could not even start, because its start needed Redis. The outage took 2 hours and 6 minutes.\n\n**Lessons:** change one node, check, then continue. Two valid passwords for one ACL user permit a change without a stop (topic R5.5). Test that the application starts without Redis."
+        },
+        {
+          "id": "r6.2.sub.operations",
+          "label": "Operations",
+          "details": "A **post-mortem** is a written report after an incident. A good one is **blameless**: it asks why the system permitted the error.\n\nRead each story with five questions:\n\n1. What was the **trigger**, and what was the older weakness behind it?\n2. What kept the failure alive after the trigger was gone?\n3. Which number showed it first, and who looked at it?\n4. Which first action made it worse?\n5. Which change prevents the full class of failures?\n\nBe careful with the cause, and read the original report. We searched the reports of GitLab (January 2017) and Roblox (October 2021), and neither contains the word \"Redis\". The [Slack incident of February 2022](https://slack.engineering/slacks-incident-on-2-22-22/) was about Memcached, but the same thing can happen with Redis.\n\nThe practices in the concern below come from the stories on this page."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r6.2.link.openai",
+            "title": "March 20 ChatGPT outage: Here’s what happened",
+            "url": "https://openai.com/index/march-20-chatgpt-outage/",
+            "source": "OpenAI",
+            "type": "article",
+            "date": "2023-03-24",
+            "visual": "",
+            "about": "A short and clear report of the redis-py bug: who saw what, how the two queues got out of step, and what OpenAI changed. It does not show code or the fixed version numbers.",
+            "covers": [
+              "Client library bugs"
+            ]
+          },
+          {
+            "id": "r6.2.link.transloadit",
+            "title": "US-East incident caused by Redis connection exhaustion",
+            "url": "https://transloadit.com/blog/2025/09/us-east-redis-connection-exhaustion-post-mortem/",
+            "source": "Transloadit",
+            "type": "article",
+            "date": "2025-09-03 (updated 2026-09-13)",
+            "visual": "",
+            "about": "The connection leak: timeline, cause, detection with `connected_clients`, and a list of repairs. An update describes the second leak. It gives no number of connections.",
+            "covers": [
+              "Too many connections"
+            ]
+          },
+          {
+            "id": "r6.2.link.twilio",
+            "title": "Billing Incident Post-Mortem: Breakdown, Analysis and Root Cause",
+            "url": "https://www.twilio.com/en-us/blog/company/communications/billing-incident-post-mortem-breakdown-analysis-and-root-cause-html",
+            "source": "Twilio",
+            "type": "article",
+            "date": "2013-07-23",
+            "visual": "",
+            "about": "The story with the most lessons: full syncs, a restart, a wrong configuration file and lost balances, with a timeline. It does not give the Redis version or the configuration lines.",
+            "covers": [
+              "Lost data after a restart",
+              "Configuration and passwords"
+            ]
+          },
+          {
+            "id": "r6.2.link.github-2016",
+            "title": "January 28th Incident Report",
+            "url": "https://blog.github.com/news-insights/company-news/january-28th-incident-report/",
+            "source": "GitHub Blog",
+            "type": "article",
+            "date": "2016-02-03",
+            "visual": "",
+            "about": "A power failure, Redis clusters that were offline, and an application that needed Redis for its start. Redis is only one part of the story. It gives no detail about the Redis setup.",
+            "covers": [
+              "Configuration and passwords"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r6.2.link.coinbase",
+            "title": "Incident Post Mortem: January 29, 2021",
+            "url": "https://web.archive.org/web/20210219000547/https://blog.coinbase.com/incident-post-mortem-january-29-2021-5ab5247e43da",
+            "source": "Coinbase (archived copy)",
+            "type": "article",
+            "date": "2021-02-05",
+            "visual": "diagram",
+            "about": "The first 13 seconds of an outage, step by step, with graphs of connections and timeouts. It also shows which failed calls the dashboards did not count. It gives no absolute numbers for the traffic.",
+            "covers": [
+              "Cache failure and overload",
+              "Too many connections"
+            ]
+          },
+          {
+            "id": "r6.2.link.discord",
+            "title": "Unavailable Guilds & Connection Issues",
+            "url": "https://discordstatus.com/incidents/qk9cdgnqnhcn",
+            "source": "Discord Status",
+            "type": "article",
+            "date": "2017-10-16",
+            "visual": "",
+            "about": "A long timeline from a correct Redis failover to a full restart of the service. The report says clearly that the cause of the later failures was not known. It does not name the bug in the client code.",
+            "covers": [
+              "Failover that does not work"
+            ]
+          },
+          {
+            "id": "r6.2.link.gitlab-quorum",
+            "title": "Incident Review: Redis-sidekiq sentinel loss of redundancy results in increased 500 errors",
+            "url": "https://gitlab.com/gitlab-com/gl-infra/production/-/work_items/8203",
+            "source": "GitLab (issue tracker)",
+            "type": "article",
+            "date": "2023-01-05",
+            "visual": "",
+            "about": "The review of the failover that could not start: a dead node for more than 30 days, and a removed alert. Some linked pages are only for GitLab employees.",
+            "covers": [
+              "Failover that does not work",
+              "Operations"
+            ]
+          },
+          {
+            "id": "r6.2.link.heroku-2020",
+            "title": "API Issues",
+            "url": "https://status.heroku.com/incidents/2021",
+            "source": "Heroku Status",
+            "type": "article",
+            "date": "2020-04-30",
+            "visual": "",
+            "about": "An analytics Redis server becomes full, and the main API fails with it. The report is short, and it does not give the memory size or the eviction policy. The page needs JavaScript.",
+            "covers": [
+              "Full memory and eviction"
+            ]
+          },
+          {
+            "id": "r6.2.link.ibm-eviction",
+            "title": "Understanding Redis Eviction Behavior with Sidekiq and Terraform Enterprise (TFE)",
+            "url": "https://www.ibm.com/support/pages/understanding-redis-eviction-behavior-sidekiq-and-terraform-enterprise-tfe",
+            "source": "IBM Support",
+            "type": "docs",
+            "date": "2026-10-22",
+            "visual": "",
+            "about": "A short support page: why an eviction policy damages a job queue, and why `noeviction` needs an alert and enough memory. It describes no single incident. It says that the default configuration of Redis causes the problem, but the default policy of Redis is `noeviction`.",
+            "covers": [
+              "Full memory and eviction"
+            ]
+          },
+          {
+            "id": "r6.2.link.heroku-2014",
+            "title": "Dynos Unable to Start",
+            "url": "https://status.heroku.com/incidents/642?postmortem",
+            "source": "Heroku Status",
+            "type": "article",
+            "date": "2014-06-25",
+            "visual": "",
+            "about": "The report of the password change on four Redis servers at the same time, with the correct procedure and the repairs. It is older than the Redis ACLs. The page needs JavaScript.",
+            "covers": [
+              "Configuration and passwords"
+            ]
+          },
+          {
+            "id": "r6.2.link.square",
+            "title": "Incident Summary: 2017-03-16",
+            "url": "https://web.archive.org/web/20210818034431/https://medium.com/square-corner-blog/incident-summary-2017-03-16-2f65be39297",
+            "source": "Square Corner Blog (archived copy)",
+            "type": "article",
+            "date": "2017-03-17",
+            "visual": "",
+            "about": "A retry loop of up to 500 attempts without a pause, from the first alert to the repair, with the use of `SLOWLOG` and `MONITOR`. It gives the times of the outage, but no command rate and no other numbers of the Redis load.",
+            "covers": [
+              "Slow commands and retry loops"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r6.2.link.figma",
+            "title": "Postmortem: Service Disruptions on June 6 & 7, 2022",
+            "url": "https://www.figma.com/blog/postmortem-service-disruptions-on-june-6-and-7-2022/",
+            "source": "Figma",
+            "type": "article",
+            "date": "2022-06-15",
+            "visual": "",
+            "about": "A search for a cause that hides well: four outages, wrong ideas, and then the buffer of the cluster bus. The code changed later: in the source of 8.12.2, each link has a queue of messages and not one buffer.",
+            "covers": [
+              "Slow commands and retry loops"
+            ]
+          },
+          {
+            "id": "r6.2.link.circleci",
+            "title": "Public IR - Major - Increased Wait Times for Machine Jobs 09-11-2024",
+            "url": "https://discuss.circleci.com/t/public-ir-major-increased-wait-times-for-machine-jobs-09-11-2024/52017",
+            "source": "CircleCI",
+            "type": "article",
+            "date": "2024-09-20",
+            "visual": "",
+            "about": "An incident of ten hours with a backlog, more memory, a second Redis cluster and more shards. The Redis cause is only one sentence near the end. It does not show the scan commands.",
+            "covers": [
+              "Slow commands and retry loops"
+            ]
+          },
+          {
+            "id": "r6.2.link.cascading",
+            "title": "Addressing Cascading Failures",
+            "url": "https://sre.google/sre-book/addressing-cascading-failures/",
+            "source": "Google SRE Book",
+            "type": "book",
+            "date": "no date (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "The theory behind most stories here: overload, retries, cold caches, load shedding, and how to stop a failure that feeds itself. It has no Redis content.",
+            "covers": [
+              "Cache failure and overload",
+              "Slow commands and retry loops"
+            ]
+          }
+        ],
+        "more": [
+          {
+            "id": "r6.2.link.redis-py-cve",
+            "title": "redis-py Race Condition due to incomplete fix (CVE-2023-28859)",
+            "url": "https://github.com/advisories/GHSA-8fww-64cx-x8p5",
+            "source": "GitHub Advisory Database",
+            "type": "reference",
+            "date": "2023-03-26",
+            "visual": "",
+            "about": "The affected and the fixed versions of redis-py for the second part of the ChatGPT bug. It links to the discussion, but it does not explain the bug with an example.",
+            "covers": [
+              "Client library bugs"
+            ]
+          }
+        ],
+        "notRecommended": [
+          {
+            "id": "r6.2.link.moodle",
+            "title": "How a Missing Redis Policy Took Down Moodle During Final Exams: A Post-Mortem",
+            "url": "https://02687.com/blog/moodle-redis-session-outage-post-mortem/",
+            "source": "02687.com",
+            "type": "article",
+            "date": "2026-05-14",
+            "visual": "",
+            "about": "A story of evicted sessions in an exam: `allkeys-lru` for sessions and cache on one server of 4 GB. The new server for sessions has no persistence, so a restart logs out all users.",
+            "covers": [
+              "Full memory and eviction"
+            ],
+            "reason": "The post has no named author and no name for the school. Nobody can check the incident or its numbers. For the choice of the policy, use the IBM page and topic R5.2."
+          }
+        ]
+      },
+      "blogs": [],
+      "choose": null,
+      "concerns": [
+        {
+          "id": "r6.2.con.operations",
+          "label": "Operations",
+          "terms": [
+            {
+              "term": "post-mortem",
+              "text": "A written report after an incident: impact, timeline, causes and actions."
+            },
+            {
+              "term": "blameless",
+              "text": "The report looks for weak points in the system, not for a guilty person."
+            },
+            {
+              "term": "trigger",
+              "text": "The event that started the incident, for example a deploy or a restart."
+            },
+            {
+              "term": "cascading failure",
+              "text": "One failed part puts more load on the others, and they fail too."
+            },
+            {
+              "term": "retry storm",
+              "text": "Failed calls that all come again make more load than the normal traffic."
+            },
+            {
+              "term": "blast radius",
+              "text": "The number of users and services that one failure can reach."
+            },
+            {
+              "term": "corrective action",
+              "text": "A task with an owner that prevents the same class of failures."
+            },
+            {
+              "term": "game day",
+              "text": "A planned exercise in which a team causes a failure and practises the reaction."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r6.2.bp.promote-not-restart",
+              "text": "Before you restart a busy primary, save the evidence, and check if you can promote a replica.",
+              "why": "A restart can load the wrong file, and it deletes the counters. Twilio lost all balances in Redis in a restart.",
+              "whyNot": "If there is no replica and the process does not answer, a restart can be the only way. First check the configuration file and copy the data files."
+            },
+            {
+              "id": "r6.2.bp.separate-roles",
+              "text": "Use separate Redis servers for cache, sessions, jobs and optional data.",
+              "why": "They need different eviction policies. At Heroku, a full analytics server caused errors in the main API, because most requests wrote to it.",
+              "whyNot": "For a small application, one server with `noeviction`, a large reserve and an alert can be sufficient."
+            },
+            {
+              "id": "r6.2.bp.bounded-retries",
+              "text": "Give each Redis call a timeout, a small number of retries, and a growing random pause.",
+              "why": "Retries without a pause keep a server overloaded. At Square, up to 500 retries kept the login service down.",
+              "whyNot": "Do not repeat a command such as `INCR` after a timeout if a double count is a problem. It possibly already ran."
+            },
+            {
+              "id": "r6.2.bp.one-node-at-a-time",
+              "text": "Change one node, check a write and a read, and then continue with the next node.",
+              "why": "Heroku changed four passwords together, and GitLab stopped three nodes together. Copies do not help against the same change on all of them.",
+              "whyNot": "If an attacker has the password, speed is more important than a slow change."
+            },
+            {
+              "id": "r6.2.bp.alert-redundancy",
+              "text": "Send an alert when a copy or a Sentinel is missing, although the service still works.",
+              "why": "GitLab ran with a dead node for more than 30 days. The next failure had no quorum.",
+              "whyNot": "A short restart is normal. Wait some minutes before the alert, so that the team does not turn it off as noise."
+            },
+            {
+              "id": "r6.2.bp.count-failures",
+              "text": "Measure timeouts, refused connections and errors in the client, not only successful calls.",
+              "why": "The dashboards of Coinbase and Transloadit did not count the failed calls, so they did not show the problem.",
+              "whyNot": "No safe exception. A counter for errors costs almost nothing."
+            },
+            {
+              "id": "r6.2.bp.practise-failure",
+              "text": "Stop Redis in a test system at regular times, and look at the application.",
+              "why": "You then see hard dependencies, such as an application that cannot start without Redis. GitHub found this one in a real outage.",
+              "whyNot": "In production, start with a small part of the traffic, and only after the test system passed."
+            }
+          ],
+          "links": [
+            {
+              "id": "r6.2.link.postmortem-culture",
+              "title": "Postmortem Culture: Learning from Failure",
+              "url": "https://sre.google/sre-book/postmortem-culture/",
+              "source": "Google SRE Book",
+              "type": "book",
+              "date": "no date (checked 2026-12-22)",
+              "visual": "",
+              "about": "Why a report without blame works better, when to write one, and how a team reviews it. The book also has an example report. It is general, without Redis.",
+              "covers": [
+                "Operations"
+              ]
+            },
+            {
+              "id": "r6.2.link.postmortem-io",
+              "title": "Entries tagged redis",
+              "url": "https://postmortem.io/tags/redis/",
+              "source": "postmortem.io",
+              "type": "reference",
+              "date": "no date (checked 2026-12-22)",
+              "visual": "",
+              "about": "A list of 17 incident reports with the tag \"redis\", each with a link to the original. Read the original: in some of them, Redis is only a victim.",
+              "covers": [
+                "Operations"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r6.2.q.restart",
+          "q": "A Redis primary with account balances is overloaded. A colleague wants to restart it. What can go wrong, and what do you do?",
+          "a": "Twilio had this case in 2013. After the restart, the server looked for an AOF that did not exist, and it started empty.\n\n- **First, find the load.** Look at `INFO replication` and `INFO stats`. An increase of `sync_full` shows that replicas ask for full copies.\n- **Do not restart.** If a replica has all the data, promote it.\n- **If you must restart,** find the file in `config_file` of `INFO server`. Compare its `appendonly` with `CONFIG GET appendonly` and with the data files. Copy the data files first.\n- **Prevention:** set a larger `repl-backlog-size`, so that a short network failure needs only a partial sync.\n- **In the application:** a missing balance is an error and not zero. The database must hold the real balance."
+        },
+        {
+          "id": "r6.2.q.stampede",
+          "q": "One cache node restarts, and the database behind it stays overloaded for hours. Why does it not recover by itself?",
+          "a": "The failure feeds itself. The misses overload the database, and the calls reach their timeout. A call that fails does not fill the cache, so the next request is also a miss. Retries add more load. Coinbase and Slack described this cycle.\n\nTo stop it, reduce the load first:\n\n- Accept only a part of the traffic, and increase it slowly while the cache fills.\n- Turn off background jobs and retries.\n\nTo prevent it:\n\n- Let one request load a key, and let the others wait or use an old value.\n- Limit the number of parallel database calls.\n- Give pools a maximum size.\n- Test the system with an empty cache before a real failure does it."
+        },
+        {
+          "id": "r6.2.q.no-failover",
+          "q": "You have three nodes with Redis and Sentinel. The primary fails, but no replica takes over. What are possible causes?",
+          "a": "- **No majority:** another Sentinel was already down. With one of three, no election is possible. This happened at GitLab in 2023.\n- **No suitable replica:** the replica lost its link long ago, or it has `replica-priority 0`.\n- **Wrong addresses:** the Sentinels know an address that is not reachable, for example with Docker or NAT.\n- **The failover worked, but not the client:** it still uses the old address. Discord had such a bug in 2017.\n\n**Prevention:** run `SENTINEL CKQUORUM <name>` regularly. Send an alert if it is not `OK`, and also if the number of usable Sentinels falls. With 2 of 3, the reply is still `OK`. Do a planned failover on a test system with the real clients. After it, check a write and not only a `PING`."
+        },
+        {
+          "id": "r6.2.q.analytics-full",
+          "q": "Each request writes an analytics event to Redis. One day, all requests fail with `OOM`. What went wrong?",
+          "a": "The workers that read the events were too slow, so the list grew to `maxmemory`. With `noeviction`, Redis refuses new writes. The code did not catch this error, so optional data stopped the main function. Heroku had a similar incident in 2020.\n\n- **Now:** turn off the analytics writes, or cut the list with `LTRIM`.\n- **In the code:** catch the error of the optional write, and continue.\n- **In Redis:** give the data a maximum, for example `XADD events MAXLEN ~ 100000 * ...`.\n- **In the architecture:** use an own server, so that it cannot fill the memory of sessions or jobs.\n- **Monitoring:** watch the length of the queue and the age of its oldest entry, not only the memory."
+        },
+        {
+          "id": "r6.2.q.eviction-policy",
+          "q": "Students lose their sessions in an exam, but no server restarted. What do you check, and what do you change?",
+          "a": "First compare `evicted_keys` and `expired_keys` in `INFO stats`. If `evicted_keys` grows, the memory is full, and the policy permits the removal of sessions.\n\nA common cause is one server for sessions and cache with `allkeys-lru`. New cache entries then push the sessions out.\n\n- **Now:** `CONFIG SET maxmemory-policy noeviction` stops the eviction. But a full server then refuses new logins and cache writes. Also delete cache keys or add memory.\n- **Then:** use two servers. The cache gets `allkeys-lru`. The sessions get `noeviction`, enough memory and an alert.\n- **Alert:** each eviction on the session server is a problem, so the limit is zero."
+        },
+        {
+          "id": "r6.2.q.retry-loop",
+          "q": "Redis has 100% CPU, but the number of users is normal. `SLOWLOG` shows no very slow command. What do you suspect?",
+          "a": "Many fast commands can also fill one core. Look at `INFO commandstats` two times, and compare the numbers of calls.\n\n- **A retry loop:** many `watch`, `get` and `exec` calls, but few successful changes. Square had such a loop in 2017.\n- **A hot key:** `HOTKEYS` or a client that sends the same `GET` thousands of times.\n- **New connections:** `total_connections_received` grows quickly.\n\nFor the retry loop, limit the attempts and add a random pause that grows. Better, remove the conflict: one `INCRBY`, one `INCREX` or a Lua script needs no retry at all. A larger server only hides the loop until the next peak."
+        },
+        {
+          "id": "r6.2.q.wrong-user",
+          "q": "A user sees the profile of another user, but only sometimes, and only at high load. How can Redis be a part of this?",
+          "a": "A connection can contain an old reply. This happens if a request stops after the send and before the read, and the connection goes back to the pool. The next caller then reads the wrong reply. ChatGPT had this problem in March 2023 through a bug in redis-py.\n\nAlso check simple causes: a cache key without the user ID, or a CDN that caches private pages.\n\n- **Now:** turn off the cache for private data, and restart the clients.\n- **Client:** update the library. After a cancelled call or a timeout, close the connection.\n- **Defence:** store the user ID in the value, and compare it with the ID of the request.\n- **Test:** cancel many calls under load, and check that each reply belongs to its request."
+        },
+        {
+          "id": "r6.2.q.boot",
+          "q": "What goes wrong if your application needs Redis at the start, and all servers restart after a power failure?",
+          "a": "The application processes stop at the start, because Redis is not ready. An automatic restart can then try again and again. Even the pages that need no Redis are down. GitHub had this case in January 2016, and the outage took more than two hours.\n\n- Connect to Redis at the first use, and not at the start.\n- Set a short timeout and a circuit breaker. A **circuit breaker** stops the calls for a time after many errors.\n- Decide for each feature what happens without Redis: slower, limited or off.\n- Add a test that starts the application without Redis.\n- Do not let a liveness check depend on Redis. If it does, the platform restarts healthy processes."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r6.2.pr.mixed-replies",
+          "task": "Read the data of another user, as in the ChatGPT incident.\n\n1. Run `docker run -d --name mix redis:8.12.2`. Wait 2 seconds. Open `docker exec -it mix bash`.\n2. Run `redis-cli MSET user:1 ana user:2 ben`.\n3. Open one connection by hand: `exec 3<>/dev/tcp/127.0.0.1/6379`.\n4. The first request asks for Ana, and then it is cancelled. Nobody reads the reply: `printf 'GET user:1\\r\\n' >&3`.\n5. A second request uses the same connection and asks for Ben: `printf 'GET user:2\\r\\n' >&3`.\n6. Read one reply: `read -r size <&3; read -r value <&3; echo \"$value\"`.\n7. Now do it correctly. Close the connection with `exec 3>&-`, and do steps 3, 5 and 6 again.\n8. Leave with `exit`, and clean up with `docker rm -f mix`.",
+          "check": "Step 6 prints `ana`, although the second request asked for `user:2`. Redis made no error: it sent both replies in the correct order. After the new connection in step 7, you get `ben`. This is why a client must close a connection after a cancelled call."
+        },
+        {
+          "id": "r6.2.pr.retry-storm",
+          "task": "Make a small version of the retry loop at Square.\n\n1. Run `docker network create storm` and `docker run -d --name storm-r --network storm redis:8.12.2`.\n2. Open `docker run --rm -it --network storm python:3.13-slim bash`, and run `pip install redis`.\n3. Write a Python script with 50 threads that start together. Each thread has its own connection to `storm-r`.\n4. Before the start, the script runs `SET balance 0` and `CONFIG RESETSTAT`.\n5. Each thread adds 1 to `balance` with `WATCH`, `GET`, `MULTI`, `SET` and `EXEC`. After a `WatchError`, it tries again immediately.\n6. At the end, print `balance` and the calls of `cmdstat_exec` from `INFO commandstats`.\n7. Add a random pause before each retry. Its maximum starts at 20 ms, and it doubles each time, up to 1 second.\n8. Replace the transaction with `INCR`, and print the calls of `cmdstat_incrby`. redis-py sends `INCRBY`.\n9. Leave with `exit`. Clean up with `docker rm -f storm-r` and `docker network rm storm`.",
+          "check": "`balance` is 50 in all versions. For these 50 changes, the first version needed about 420 to 480 `EXEC` calls in our tests. With the random pause, it needed about 180 to 190. Your numbers are different, but the order is the same. The last version needs exactly 50 calls and no retry."
+        },
+        {
+          "id": "r6.2.pr.optional-data",
+          "task": "Let optional data stop the main function, as at Heroku.\n\n1. Run `docker run -d --name tank redis:8.12.2 redis-server --save \"\" --maxmemory 10mb`. Wait 2 seconds.\n2. Open `docker exec -it tank redis-cli`. Run `SET session:1 ana`.\n3. Nobody reads the analytics list, so it grows:\n\n`EVAL \"for i=1,100000 do redis.call('RPUSH',KEYS[1],string.rep('x',200)) end return redis.call('LLEN',KEYS[1])\" 1 analytics`\n\n4. A user logs in: `SET session:2 ben`. Then read an old session: `GET session:1`.\n5. Find the signal: `INFO errorstats`.\n6. Repair it: `LTRIM analytics -1000 -1`. Then do the login again.\n7. Prevent it with a stream that has a maximum length:\n\n`EVAL \"for i=1,100000 do redis.call('XADD',KEYS[1],'MAXLEN','~',1000,'*','e',string.rep('x',200)) end return redis.call('XLEN',KEYS[1])\" 1 events`\n\n8. Log in again: `SET session:3 cy`.\n9. Leave with `exit`, and clean up with `docker rm -f tank`.",
+          "check": "In step 4, `SET` fails with `OOM command not allowed`, but `GET` still prints `ana`. Step 5 prints `errorstat_OOM:count=1`. After the repair, `SET` prints `OK`. The script in step 7 also adds 100,000 events, but `XLEN` is only a little above 1,000. Step 8 prints `OK`."
+        },
+        {
+          "id": "r6.2.pr.dead-sentinel",
+          "task": "Repeat the GitLab incident: one dead node, and then the primary fails.\n\n1. Run `docker network create --subnet 172.31.77.0/24 quo`. If this range is in use, select a different one.\n2. Run `docker run -d --name quo-1 --network quo --ip 172.31.77.11 redis:8.12.2`.\n3. Run `docker run -d --name quo-2 --network quo --ip 172.31.77.12 redis:8.12.2 redis-server --replicaof 172.31.77.11 6379`.\n4. Start a Sentinel: `docker run -d --name quo-s1 --network quo redis:8.12.2 sh -c 'touch s.conf; exec redis-sentinel s.conf --sentinel monitor jobs 172.31.77.11 6379 2 --sentinel down-after-milliseconds jobs 5000'`.\n5. Do step 4 again with the names `quo-s2` and `quo-s3`. Wait 20 seconds.\n6. Nobody sees the first failure: `docker stop quo-s3`. Wait 7 seconds.\n7. Look at the signal: `docker exec quo-s1 redis-cli -p 26379 SENTINEL CKQUORUM jobs`. Then run `docker exec quo-1 redis-cli SET job:1 ok`.\n8. The machine with the primary and a Sentinel fails: `docker kill quo-1 quo-s2`. Wait 20 seconds.\n9. Do the `CKQUORUM` command again. Then try a write: `docker exec quo-2 redis-cli SET job:2 x`.\n10. Repair it by hand: `docker exec quo-2 redis-cli REPLICAOF NO ONE`. Do the write again, and run `docker exec quo-2 redis-cli GET job:1`.\n11. Clean up with `docker rm -f quo-1 quo-2 quo-s1 quo-s2 quo-s3` and `docker network rm quo`.",
+          "check": "Step 7 prints `OK 2 usable Sentinels`. The number 2 and not 3 is the early warning, although the reply starts with `OK`. In step 9, you see `NOQUORUM 1 usable Sentinels`, and the write fails with `READONLY`. The replica has all the data, but nobody may promote it. After step 10, the write prints `OK`, and `job:1` is still `ok`."
+        },
+        {
+          "id": "r6.2.pr.slow-scan",
+          "task": "See that a scan can also block the server.\n\n1. Run `docker run -d --name scan redis:8.12.2`. Wait 2 seconds. Open `docker exec -it scan redis-cli`.\n2. Add 2 million keys. This blocks the server for some seconds:\n\n`EVAL \"for i=1,2000000 do redis.call('SET','key:'..i,i) end return redis.call('DBSIZE')\" 0`\n\n3. Run `SLOWLOG RESET`. The limit of the slow log is 10 milliseconds by default.\n4. Look for jobs in one large step: `SCAN 0 MATCH job:* COUNT 5000000`.\n5. Run `SLOWLOG GET 1`. The third line is the time in microseconds.\n6. Run `SLOWLOG RESET` and `CONFIG RESETSTAT`, and leave with `exit`.\n7. Use small steps: `docker exec scan redis-cli --scan --pattern 'job:*' --count 1000`.\n8. Run `docker exec scan redis-cli SLOWLOG LEN` and `docker exec scan redis-cli INFO commandstats`.\n9. Clean up with `docker rm -f scan`.",
+          "check": "No key matches, so both scans find nothing. The large step in step 4 took about 450 to 600 ms in our tests, and no other client got an answer in this time. In step 8, the slow log is normally empty. `cmdstat_scan` shows about 2,000 calls with less than 1 ms for each. The total work is similar, but other clients can work between the calls."
+        }
+      ]
+    }
+  ]
+}
