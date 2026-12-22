@@ -974,7 +974,7 @@
         {
           "id": "r1.1.q.protected-mode-remote",
           "q": "A Redis server has protected mode set to `yes`, but a client on another host connects and runs commands. How can this happen?",
-          "a": "Protected mode blocks remote clients only when the `default` user has `nopass`, which means no password. Thus there are two cases:\n- Someone set a password for the `default` user. Then protected mode does not block remote connections. The client knows that password.\n- The `default` user still has no password, but the client authenticates as a named ACL user. Then the `default` user is not the only way in.\n\nProtected mode is only a safety net for a new server. `bind`, a firewall and strong passwords give the real protection."
+          "a": "Protected mode refuses remote clients only while the `default` user has `nopass`, which means no password. Thus someone gave the `default` user a password. From then on, protected mode does not refuse remote connections. There are two ways in:\n- The client knows the password of the `default` user.\n- The client authenticates as a named ACL user.\n\nWhile the `default` user has no password, Redis refuses a remote client before it can log in. A named ACL user cannot get in then.\n\nProtected mode is only a safety net for a new server. `bind`, a firewall and strong passwords give the real protection."
         }
       ],
       "explainers": [],
