@@ -1,0 +1,2494 @@
+{
+  "id": "r4",
+  "title": "Phase 4: Patterns",
+  "topics": [
+    {
+      "id": "r4.1",
+      "title": "Caching patterns",
+      "before": [
+        "r1.2",
+        "r3.1"
+      ],
+      "plain": "A cache is like a notepad next to the phone. You write down the numbers that you call often, so that you do not open the big phone book each time. The hard part is to notice when a number in the notepad is old.",
+      "subtopics": [
+        {
+          "id": "r4.1.sub.cache-aside",
+          "label": "Cache-aside",
+          "details": "**Cache-aside** (also called lazy loading) is the most common pattern. The application talks to the cache and to the database itself:\n\n1. Read the key from Redis. If it is there, this is a **hit**, and you return it.\n2. If it is not there, this is a **miss**. Read the database.\n3. Store the result with a TTL: `SET cache:product:7 \"...\" EX 300`. Then return it.\n\nRedis then holds only data that somebody asked for. An empty cache is slow, but the answers are still correct. The costs are three steps for each miss, and data that can be old.\n\nData that no longer matches the database is **stale**. The TTL (time to live, topic R1.2) limits how long a stale entry can stay."
+        },
+        {
+          "id": "r4.1.sub.through",
+          "label": "Read-through and write-through",
+          "details": "In these two patterns, a cache layer sits between the application and the database. The application talks only to this layer.\n\n- **Read-through:** on a miss, the layer loads the data from the database. The steps are the same as in cache-aside, but the code is in one place.\n- **Write-through:** each write goes to the database and to the cache before the application gets its answer.\n\nRedis does not load from your database by itself. A library, a framework or your own data class must be the layer.\n\nWrite-through keeps recently written data in the cache. The costs are slower writes and entries that nobody reads. The two writes are not one transaction. If the second one fails, or if two writers finish in a different order, the cache can still be wrong. Keep a TTL."
+        },
+        {
+          "id": "r4.1.sub.behind",
+          "label": "Write-behind and write-around",
+          "details": "- **Write-behind** (also called write-back): the application writes only to the cache and continues. A worker writes the changes to the database later, often in batches. Writes are fast, and many changes of one counter become one database write.\n- **Write-around:** the application writes only to the database. The cache gets the data at the next read miss. If the cache can still hold an old entry, also delete it. This pattern fits data that you write once and read rarely.\n\n**Write-behind can lose data.** Until the worker finishes, Redis has the only copy. A crash can lose it, because by default Redis saves only snapshots from time to time. A failover can also lose it, because replication is asynchronous. Use it only for data that you can lose or build again, such as view counts."
+        },
+        {
+          "id": "r4.1.sub.invalidation",
+          "label": "Invalidation",
+          "details": "**Invalidation** removes or replaces a cache entry after the source data changed. There are three usual ways:\n\n- **TTL only:** simple, and it needs no extra code. Readers can see old data until the TTL ends.\n- **Delete on write:** write to the database, commit, then `DEL` the key. The next read loads the new value.\n- **Change data capture (CDC):** a separate process reads the change log of the database, and deletes or updates the keys. It also sees writes that did not come from your application. It adds a short delay.\n\nYou can combine them. Uber uses all three and reports better consistency with them.\n\nDo not delete before the database write. A reader can then load the old value and store it again before the write is complete."
+        },
+        {
+          "id": "r4.1.sub.race",
+          "label": "Stale-write race",
+          "details": "Delete on write has one gap, and it needs a slow reader:\n\n1. The reader gets a miss and reads the **old** value from the database.\n2. The writer changes the database and deletes the key.\n3. The reader stores the old value. It stays until the TTL ends.\n\n**Why delete, not update?** With an update, two writers can store their values in the wrong order, and the older value wins. A second `DEL` does no harm. But the delete does not close the gap above.\n\nA **lease** closes it. On a miss, the reader first stores a mark that is different for each attempt: `SET key lease:A NX EX 10`. Later it writes only if its mark is still there: `SET key value IFEQ lease:A EX 300` (Redis 8.4). The writer deletes the key, and the mark with it, so the late write returns nil. Other readers must treat a mark as a miss. Without their own mark, they wait or read the database, but they do not store the value.\n\nAnother way is a version in the key name. You can also keep a version number in each entry, with a Lua check. The writer must then store a mark with the new version, because a deleted key has no version to compare. A lease does not help if the reader loads from a database replica that is behind."
+        },
+        {
+          "id": "r4.1.sub.stampede",
+          "label": "Stampede protection",
+          "details": "A **cache stampede** (also called dogpile or thundering herd) starts when a popular key expires. All requests miss together, and all of them run the same database query.\n\n- **Lock:** one request takes `SET lock:key token NX PX 5000` and loads. The others wait and read the cache again.\n- **Request coalescing:** callers in one process share one running load. It needs no Redis lock, but each process still sends one query.\n- **Stale-while-revalidate:** store a \"fresh until\" time in the value, and give the key a longer TTL. After that time, readers get the old value at once, and one of them refreshes it.\n- **Probabilistic early expiration (XFetch):** each reader refreshes early at random. The rule is `now - delta * beta * ln(random) >= expiry`. `delta` is the time of the last load, and `beta` is normally 1. The chance grows when the expiry comes near.\n\nA lock protects the database best, but callers wait. The last two avoid the wait. An empty cache still needs a lock or coalescing."
+        },
+        {
+          "id": "r4.1.sub.penetration",
+          "label": "Penetration and avalanche",
+          "details": "**Cache penetration:** requests ask for keys that do not exist in the database. Each one is a miss, so the cache gives no protection.\n\n- **Negative caching** stores a mark such as `__none__` with a short TTL. Delete the mark when you create the record.\n- A **Bloom filter** (topic R2.7) says \"certainly not there\" or \"possibly there\". It also helps against random IDs, which negative caching cannot stop.\n\n**Cache avalanche:** many keys expire at almost the same time, for example after a bulk load, or the cache restarts empty. The database then gets a large wave of queries.\n\n- **TTL jitter** adds a random part to each TTL, for example 300 seconds plus or minus 10%. The total number of loads stays about the same, but the peak is lower.\n\nJitter does not help one hot key. That is the stampede problem."
+        },
+        {
+          "id": "r4.1.sub.hit-ratio",
+          "label": "Hit ratio and cache failure",
+          "details": "The **hit ratio** is hits / (hits + misses). `INFO stats` gives `keyspace_hits` and `keyspace_misses`. These counters are for the full server since the start or since `CONFIG RESETSTAT`. Each key that a read command looks up counts, also with `EXISTS` and `TTL`. Thus also count hits in your application, for each type of entry.\n\nA small change can be large for the database. From 99% to 98%, the number of misses doubles.\n\n**When Redis is down,** each read becomes a miss, and the database can fail too. Plan for it:\n\n- Use a short timeout, and treat a cache error as a miss. By default, redis-py 8 waits 5 seconds for each attempt and retries 10 times. In our test with a server that did not answer, one `GET` failed after about 60 seconds. Set the timeout and the number of retries.\n- Limit the number of parallel database loads, and reject or delay the rest.\n- Keep a small local cache, or serve old data if you can.\n- Test the service with the cache off."
+        },
+        {
+          "id": "r4.1.sub.performance",
+          "label": "Performance",
+          "details": "A cache helps only if the hit ratio is high and a hit is much cheaper than a load. Each miss adds a read and a write to Redis.\n\n**Hot keys:** a very popular key can use a large part of one Redis node. A **local cache** in the application process answers without the network. The cost is one more copy that can be stale. With client-side caching (topic R3.1), Redis sends an invalidation message when the key changes, so the local copy can live longer.\n\nSmall values and `MGET` also help. When memory is full, the eviction policy decides which entries go. Topic R5.2 explains it. See the concern below for the terms and the best practices."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r4.1.link.cache-aside-docs",
+            "title": "Redis cache-aside",
+            "url": "https://redis.io/docs/latest/develop/use-cases/cache-aside/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A short overview: when the pattern fits, why it is hard, and which Redis commands and libraries support it. It names stampedes but does not explain the stale-write race. The latency numbers on the page are targets, not measurements.",
+            "covers": [
+              "Cache-aside",
+              "Invalidation"
+            ]
+          },
+          {
+            "id": "r4.1.link.codeahoy",
+            "title": "Caching Strategies and How to Choose the Right One",
+            "url": "https://codeahoy.com/2017/08/11/caching-strategies-and-how-to-choose-the-right-one/",
+            "source": "CodeAhoy (Umer Mansoor)",
+            "type": "article",
+            "date": "2017-08-11",
+            "visual": "diagram",
+            "about": "The best first page for the five patterns, with one simple diagram for most of them. It says that write-through is always consistent. This is true only if all writes go through the cache and no step fails. It does not cover stampedes.",
+            "covers": [
+              "Cache-aside",
+              "Read-through and write-through",
+              "Write-behind and write-around"
+            ]
+          },
+          {
+            "id": "r4.1.link.stampede-visual",
+            "title": "The Cache Stampede: When a Hot Key Expires",
+            "url": "https://www.guptasachinn.com/writing/system-design-stampede",
+            "source": "Sachin Gupta (personal blog)",
+            "type": "interactive",
+            "date": "2026-06-12",
+            "visual": "interactive",
+            "about": "Four small animations: the stampede, a lock, stale-while-revalidate and early expiration. Start here for the stampede. It also explains TTL jitter. It has no code and no Redis commands.",
+            "covers": [
+              "Stampede protection",
+              "Penetration and avalanche"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r4.1.link.redis-py-guide",
+            "title": "Redis cache-aside with redis-py",
+            "url": "https://redis.io/docs/latest/develop/use-cases/cache-aside/redis-py/",
+            "source": "Redis docs",
+            "type": "tutorial",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A full Python example with a demo server: read, delete on write, a stampede lock with a token, and hit counters. It recommends negative caching but does not show it. It does not mention the stale-write race.",
+            "covers": [
+              "Cache-aside",
+              "Invalidation",
+              "Stampede protection",
+              "Hit ratio and cache failure"
+            ]
+          },
+          {
+            "id": "r4.1.link.zyvop",
+            "title": "Redis Caching Patterns: Cache-Aside, Write-Through and the Stampede Problem",
+            "url": "https://zyvop.com/redis-caching-patterns-cache-aside-write-through-and-the-stampede-problem-ul6qw",
+            "source": "ZyVOP (Ankit Singh)",
+            "type": "article",
+            "date": "2026-10-31",
+            "visual": "diagram",
+            "about": "The most complete single article for this topic. It has a sequence diagram of the stale-write race, a fix with versions in the key name, and code for four stampede defences. The fifth, a scheduled refresh, has no code. The author says that AI helped with the text. The tests use a stand-in for Redis, not a real server.",
+            "covers": [
+              "Cache-aside",
+              "Read-through and write-through",
+              "Stale-write race",
+              "Stampede protection",
+              "Hit ratio and cache failure"
+            ]
+          },
+          {
+            "id": "r4.1.link.namju",
+            "title": "Measuring Redis cache stampede, penetration, and avalanche fixes",
+            "url": "https://namju.kim/en/posts/cache-stampede-penetration-avalanche-defense/",
+            "source": "Namju Kim (personal blog)",
+            "type": "article",
+            "date": "2026-02-09",
+            "visual": "",
+            "about": "A local test with Redis 8.4 and PostgreSQL that counts the database queries. In a burst of 200 requests, a lock reduced 200 queries to 1. TTL jitter cut the peak but not the total. It also tests negative caching and a Bloom filter. It is a test on one computer, not production.",
+            "covers": [
+              "Stampede protection",
+              "Penetration and avalanche"
+            ]
+          },
+          {
+            "id": "r4.1.link.azure-pattern",
+            "title": "Cache-Aside pattern",
+            "url": "https://learn.microsoft.com/en-us/azure/architecture/patterns/cache-aside",
+            "source": "Microsoft Azure Architecture Center",
+            "type": "docs",
+            "date": "2026-11-24",
+            "visual": "diagram",
+            "about": "A clear list of the problems to consider: lifetime, eviction, consistency and local caches. It also says when the pattern does not fit. The code is C# and uses `SET` and then `EXPIRE` in two steps. One `SET` with `EX` is safer.",
+            "covers": [
+              "Cache-aside",
+              "Invalidation"
+            ]
+          },
+          {
+            "id": "r4.1.link.elasticache-strategies",
+            "title": "Caching strategies for Memcached",
+            "url": "https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html",
+            "source": "AWS docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "Lazy loading, write-through and TTL, with advantages, disadvantages and pseudocode. The ideas also apply to Redis. It says that write-through data is never stale, but failed or reordered writes can still make it stale.",
+            "covers": [
+              "Cache-aside",
+              "Read-through and write-through"
+            ]
+          },
+          {
+            "id": "r4.1.link.prefetch",
+            "title": "Redis prefetch cache",
+            "url": "https://redis.io/docs/latest/develop/use-cases/prefetch-cache/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "How to load all reference data before the first request, and keep it current with change data capture (CDC). It names tools such as Debezium and Redis Data Integration. It fits only data that fully fits in memory.",
+            "covers": [
+              "Invalidation"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r4.1.link.aws-builders",
+            "title": "Caching challenges and strategies",
+            "url": "https://builder.aws.com/content/3K9TeXp6strMiJ4vhakpRD7BQWO/caching-challenges-and-strategies",
+            "source": "AWS Builder Center (Jas Chhabra)",
+            "type": "article",
+            "date": "2019-12-05",
+            "visual": "",
+            "about": "Lessons from Amazon services: what happens when a service depends too much on its cache, soft and hard TTLs, negative caching, and request coalescing. Read the part on external caches for the failure plan. It has no code and no Redis commands.",
+            "covers": [
+              "Hit ratio and cache failure",
+              "Stampede protection",
+              "Penetration and avalanche",
+              "Performance"
+            ]
+          },
+          {
+            "id": "r4.1.link.memcache-paper",
+            "title": "Scaling Memcache at Facebook",
+            "url": "https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf",
+            "source": "USENIX NSDI 2013 (Facebook)",
+            "type": "reference",
+            "date": "2013-04",
+            "visual": "diagram",
+            "about": "The paper that introduced leases. Read section 3.2.1 for the stale-write race and the stampede. For one set of keys, leases cut the peak database rate from 17000 to 1300 queries each second. It is about Memcached, so the commands are different.",
+            "covers": [
+              "Stale-write race",
+              "Stampede protection",
+              "Invalidation"
+            ]
+          },
+          {
+            "id": "r4.1.link.leases-diagram",
+            "title": "Leases in \"Scaling Memcache at Facebook\"",
+            "url": "https://rowjee.com/blog/leases_in_memcached",
+            "source": "Anirudh Rowjee (personal blog)",
+            "type": "article",
+            "date": "2026-08-30",
+            "visual": "diagram",
+            "about": "Two sequence diagrams of the same race: first with the problem, then with a lease. Look at these before the paper. They are notes, so the text is short. It covers Memcached, not Redis.",
+            "covers": [
+              "Stale-write race"
+            ]
+          },
+          {
+            "id": "r4.1.link.xfetch",
+            "title": "Optimal Probabilistic Cache Stampede Prevention",
+            "url": "https://cseweb.ucsd.edu/~avattani/papers/cache_stampede.pdf",
+            "source": "VLDB 2015 (Vattani, Chierichetti, Lowenstein)",
+            "type": "reference",
+            "date": "2015-04",
+            "visual": "diagram",
+            "about": "The paper behind XFetch. Read sections 1, 2 and 5: the algorithm is only a few lines. The authors tested it with one week of requests for one item of goodreads.com. The proofs need some knowledge of probability.",
+            "covers": [
+              "Stampede protection"
+            ]
+          }
+        ],
+        "more": [],
+        "notRecommended": []
+      },
+      "blogs": [
+        {
+          "id": "r4.1.blog.uber-cachefront-consistency",
+          "title": "How Uber Serves over 150 Million Reads per Second from Integrated Cache with Stronger Consistency Guarantees",
+          "url": "https://www.uber.com/us/en/blog/how-uber-serves-over-150-million-reads/",
+          "company": "Uber",
+          "source": "Uber Engineering Blog",
+          "date": "2025-08-26",
+          "problem": "CacheFront keeps database rows in Redis. A TTL and a CDC process removed old rows, but the CDC process works with a delay. After a write, a reader could still get the old row. A longer TTL gave more hits, but also more stale data.",
+          "change": "The storage engine now returns the keys of all changed rows. The query layer writes invalidation marks to Redis directly after the write. The TTL and the CDC process stay as a second and third protection. A new tool, Cache Inspector, compares the cache with the database log and counts stale rows.",
+          "result": "For one table, the team could raise the TTL to 24 hours, and the hit rate went above 99.9%. The post calls the number of stale values \"completely negligible\" but gives no exact rate. The result comes from the invalidation, the measurement and the longer TTL together.",
+          "covers": [
+            "Invalidation",
+            "Stale-write race",
+            "Hit ratio and cache failure"
+          ]
+        }
+      ],
+      "choose": {
+        "when": [
+          {
+            "text": "The same data is read many times between two changes.",
+            "why": "Each load then pays for many hits. A user profile or a product page is a good example."
+          },
+          {
+            "text": "The readers accept data that is a few seconds or minutes old.",
+            "why": "A cache is a second copy, and it can be behind the database for a short time."
+          },
+          {
+            "text": "The load is slow or expensive, and the result is small.",
+            "why": "The time that you save is then larger than the extra round trip to Redis."
+          },
+          {
+            "text": "The application still works, only slower, when the cache is empty.",
+            "why": "You can then restart or replace Redis without an outage."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "The value must be correct at the moment of the decision, such as an account balance.",
+            "why": "A stale value can cause a wrong payment. Read the database in a transaction."
+          },
+          {
+            "text": "Most requests ask for different data.",
+            "why": "The hit ratio is low, so most requests pay for Redis and for the database."
+          },
+          {
+            "text": "The database already answers fast enough.",
+            "why": "A cache adds a server, new failures and stale data. Try an index or a better query first."
+          },
+          {
+            "text": "The writes are as frequent as the reads.",
+            "why": "You delete entries before anybody reads them again."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "Cache-aside with delete on write",
+            "chooseWhen": "You read more than you write, and you want a simple default.",
+            "avoidWhen": "You cannot accept a slow first read, or many keys start cold at the same time."
+          },
+          {
+            "option": "Read-through",
+            "chooseWhen": "Several services need the same load logic, and a library supports it.",
+            "avoidWhen": "The cached form is different from the database rows, and the library cannot build it."
+          },
+          {
+            "option": "Write-through",
+            "chooseWhen": "Readers need new data in the cache directly after a write.",
+            "avoidWhen": "Most written data is never read, or slower writes are a problem."
+          },
+          {
+            "option": "Write-behind",
+            "chooseWhen": "Writes are very frequent, and you can lose or rebuild the last ones.",
+            "avoidWhen": "The data is money, orders or anything that you must not lose."
+          },
+          {
+            "option": "Write-around",
+            "chooseWhen": "You write data once and read it rarely, such as logs.",
+            "avoidWhen": "Users read the data directly after they write it. The first read is then a miss."
+          },
+          {
+            "option": "Prefetch with CDC",
+            "chooseWhen": "A small set of reference data must always be in the cache.",
+            "avoidWhen": "The data does not fit in memory, or nobody can operate the CDC process."
+          },
+          {
+            "option": "Local cache in the process",
+            "chooseWhen": "A few keys are extremely popular, and seconds of old data are acceptable.",
+            "avoidWhen": "All servers must show the same value at the same time, or the data is large."
+          }
+        ]
+      },
+      "concerns": [
+        {
+          "id": "r4.1.con.performance",
+          "label": "Performance",
+          "terms": [
+            {
+              "term": "hit ratio",
+              "text": "The part of the reads that the cache answers: hits / (hits + misses)."
+            },
+            {
+              "term": "cold cache",
+              "text": "A cache with little or no data, for example after a restart. Most reads are misses."
+            },
+            {
+              "term": "hot key",
+              "text": "One key that gets a very large part of the requests."
+            },
+            {
+              "term": "tail latency",
+              "text": "The time of the slowest requests, for example p99: 99% of the requests are faster than this value."
+            },
+            {
+              "term": "load shedding",
+              "text": "To reject some requests early, so that the rest still get an answer."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r4.1.bp.ttl-always",
+              "text": "Set a TTL with jitter on each cache entry.",
+              "why": "The TTL repairs each error in your invalidation code after a known time. Jitter stops many keys from expiring together.",
+              "whyNot": "Prefetched reference data can live longer, but also there a long TTL protects you if the update process stops."
+            },
+            {
+              "id": "r4.1.bp.protect-hot",
+              "text": "Protect the load of expensive and popular keys with a lock, coalescing or an early refresh.",
+              "why": "One expired key can otherwise send hundreds of equal queries to the database.",
+              "whyNot": "For cheap queries with few parallel readers, the extra code gives no real gain."
+            },
+            {
+              "id": "r4.1.bp.short-timeout",
+              "text": "Set a short client timeout for the cache, and treat an error as a miss.",
+              "why": "If Redis hangs, a long timeout holds all your threads. A miss lets the request continue.",
+              "whyNot": "If the database cannot carry the full load, limit the loads too. A fallback without a limit moves the failure to the database."
+            },
+            {
+              "id": "r4.1.bp.measure-hits",
+              "text": "Measure the hit ratio for each type of entry, and set an alarm for a sudden fall.",
+              "why": "The number for the full server can hide one entry type that never hits.",
+              "whyNot": "For a very small cache with one type of entry, `INFO stats` is sufficient."
+            },
+            {
+              "id": "r4.1.bp.test-off",
+              "text": "Test the service under load with the cache off.",
+              "why": "This test shows if the database survives a cache failure before a real failure shows it.",
+              "whyNot": "Do not start with production. Use a test system, or a small part of the traffic with a quick way back."
+            }
+          ],
+          "links": [
+            {
+              "id": "r4.1.link.info",
+              "title": "INFO",
+              "url": "https://redis.io/docs/latest/commands/info/",
+              "source": "Redis docs",
+              "type": "reference",
+              "date": "current docs (checked 2026-12-22)",
+              "visual": "",
+              "about": "The meaning of each counter. For this topic, read `keyspace_hits`, `keyspace_misses`, `evicted_keys` and `expired_keys` in the stats section. It does not say which hit ratio is good.",
+              "covers": [
+                "Hit ratio and cache failure",
+                "Performance"
+              ]
+            },
+            {
+              "id": "r4.1.link.client-side",
+              "title": "Client-side caching introduction",
+              "url": "https://redis.io/docs/latest/develop/clients/client-side-caching/",
+              "source": "Redis docs",
+              "type": "docs",
+              "date": "current docs (checked 2026-12-22)",
+              "visual": "diagram",
+              "about": "How a local cache stays current with invalidation messages, and which data fits. Topic R3.1 uses the same page. It does not compare the pattern with a simple local TTL cache.",
+              "covers": [
+                "Performance"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r4.1.q.steps",
+          "q": "Explain cache-aside. What happens on a read and on a write?",
+          "a": "On a read, the application asks Redis first. On a hit, it returns the value. On a miss, it reads the database, stores the value with a TTL, and returns it. On a write, it changes the database first and then deletes the key. The next read loads the new value. The cache thus holds only data that somebody asked for."
+        },
+        {
+          "id": "r4.1.q.delete-update",
+          "q": "After a database write, why do you delete the cache key and not update it?",
+          "a": "Two writers can change the database in the order A, B, but reach the cache in the order B, A. With an update, the cache then keeps the older value A. A delete has no value, so the order does not matter, and a second delete does no harm. It also saves work for entries that nobody reads again. The cost is one miss after each write. The delete does not close all races: a slow reader can still store an old value."
+        },
+        {
+          "id": "r4.1.q.race",
+          "q": "You delete the key after each write, but users sometimes see old data until the TTL ends. How is this possible?",
+          "a": "A reader can have a miss and read the old value just before the write. Then the writer changes the database and deletes the key. After that, the slow reader stores its old value.\n\n- **Lease:** the reader stores a random mark on the miss, and later writes only if the mark is still there. `SET ... IFEQ` in Redis 8.4 does this check.\n- **Versions:** the writer stores a mark with the new version, not only a `DEL`. A Lua script then refuses an older value.\n- **Short TTL:** it does not stop the race, but it limits the time.\n\nAlso check if the delete failed, or if the reader uses a database replica that is behind."
+        },
+        {
+          "id": "r4.1.q.stampede",
+          "q": "A popular key expires, and the database gets hundreds of equal queries. What can you do?",
+          "a": "This is a cache stampede. The usual solutions are:\n\n- **A lock in Redis:** one request loads, and the others wait and read the cache again.\n- **Coalescing:** each application process sends only one query for one key.\n- **Stale-while-revalidate:** readers get the old value while one of them refreshes it.\n- **Early expiration (XFetch):** a random reader refreshes the key before it expires.\n\nTTL jitter does not solve this, because it spreads many keys and not many requests for one key."
+        },
+        {
+          "id": "r4.1.q.lock-ttl",
+          "q": "In a stampede lock, what goes wrong if the lock TTL is shorter than the database query?",
+          "a": "The lock expires while the first request still loads. A second request takes the lock and starts the same query. If the database is slow, this can repeat, and the load grows at the worst time. The first request must not delete the lock of the second one, so each lock needs a random token. For a cache, a second load is only extra work, not wrong data. Set the lock TTL above the slowest normal load, and give the query its own timeout."
+        },
+        {
+          "id": "r4.1.q.three-problems",
+          "q": "What is the difference between cache penetration, cache avalanche and a cache stampede?",
+          "a": "- **Penetration:** requests ask for data that does not exist, so the cache can never answer. Use negative caching or a Bloom filter.\n- **Avalanche:** many keys expire together, or the cache is empty after a restart. Use TTL jitter, and fill the cache slowly.\n- **Stampede:** one popular key expires, and many requests load it together. Use a lock, coalescing or an early refresh.\n\nAll three send a wave of queries to the database, but the cause and the solution are different."
+        },
+        {
+          "id": "r4.1.q.behind-loss",
+          "q": "What goes wrong if you use write-behind for orders?",
+          "a": "The application tells the user that the order is complete, but only Redis has it. If Redis crashes before the worker writes to the database, the order can disappear. An append-only file on the disk makes the loss smaller, but the default sync each second still leaves a gap. A failover can also lose writes that the replica did not get. Write orders to the database first. Use write-behind for data such as view counts."
+        },
+        {
+          "id": "r4.1.q.redis-down",
+          "q": "Redis stops completely. What happens to an application with cache-aside, and how do you prepare?",
+          "a": "Each read is now a miss, so the database gets the full traffic. With a hit ratio of 95%, that is 20 times the normal number of reads. If the client timeout is long, the requests also wait for Redis first. Prepare with a short timeout, a limit for parallel database loads and load shedding. A small local cache can answer the most popular keys. Test this case before it happens, with the cache off."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r4.1.pr.hit-ratio",
+          "task": "On an empty test server, run `CONFIG RESETSTAT`. Run `SET cache:product:7 tea EX 60`, and then `GET cache:product:7` three times. Run `GET cache:product:8` once. Read `INFO stats`. Then run `TTL cache:product:7`, and read `INFO stats` again.",
+          "check": "First, `keyspace_hits` is 3 and `keyspace_misses` is 1, so the hit ratio is 75%. After `TTL`, `keyspace_hits` is 4. The counter includes reads that are not cache reads of your application."
+        },
+        {
+          "id": "r4.1.pr.lease",
+          "task": "Play the reader and the writer of the stale-write race in `redis-cli`. The key `db:user:1` is the database.\n\n1. Run `DEL cache:user:1` and `SET db:user:1 old`.\n2. Reader: run `SET cache:user:1 lease:A NX EX 60`, then `GET db:user:1`.\n3. Writer: run `SET db:user:1 new`, then `DEL cache:user:1`.\n4. Reader: run `SET cache:user:1 old IFEQ lease:A EX 60`, then `GET cache:user:1`.\n5. Do the steps again without a lease. In step 2, run `GET cache:user:1`. In step 4, run `SET cache:user:1 old EX 60`.",
+          "check": "With the lease, the last `SET` returns `(nil)`, and `GET cache:user:1` returns `(nil)`. Do step 2 to step 4 within 60 seconds. Without the lease, the last `GET cache:user:1` returns `\"old\"`, but `GET db:user:1` returns `\"new\"`."
+        },
+        {
+          "id": "r4.1.pr.stampede-lock",
+          "task": "Write a Python script with 20 threads that start together and read the key `cache:hot`. On a miss, a thread runs `INCR db:reads`, sleeps 0.2 seconds, and stores the value with a TTL of 60 seconds. Delete both keys before each run. Then add a lock: `SET lock:hot <token> NX PX 5000`. After a thread gets the lock, it must read the cache again before it loads. Threads without the lock wait 50 milliseconds and try again.",
+          "check": "Without the lock, `GET db:reads` returns `\"20\"`. With the lock, it returns `\"1\"`. After the run, `EXISTS lock:hot` returns 0, because the holder deleted its lock with `DELEX lock:hot IFEQ <token>`."
+        },
+        {
+          "id": "r4.1.pr.jitter",
+          "task": "On an empty test server, make 1000 keys with the same TTL, and run `DBSIZE` each second:\n\n`EVAL \"for i=1,1000 do redis.call('SET','fix:'..i,i,'EX',5) end return 'OK'\" 0`\n\nWait until `DBSIZE` returns 0. Then do the same with a random TTL:\n\n`EVAL \"for i=1,1000 do redis.call('SET','jit:'..i,i,'PX',math.random(4000,8000)) end return 'OK'\" 0`",
+          "check": "With the fixed TTL, `DBSIZE` goes from 1000 to 0 in about one second, after about 5 seconds. With jitter, it goes down in steps between second 4 and second 9. `DBSIZE` can still count expired keys for a moment, because Redis deletes them in small groups."
+        }
+      ]
+    },
+    {
+      "id": "r4.2",
+      "title": "Rate limiters",
+      "before": [
+        "r3.4"
+      ],
+      "plain": "A rate limiter is like the person at the door of a full museum. A few visitors can enter now, and the others must wait. In software, Redis is the shared counter, so all servers use the same number.",
+      "subtopics": [
+        {
+          "id": "r4.2.sub.fixed-window",
+          "label": "Fixed window",
+          "details": "A **rate limiter** accepts a limited number of requests in a time, for example 100 each minute for each user. It protects the service from errors, attacks and unfair use.\n\nThe **fixed window** is the simplest algorithm. One key counts the requests of one window:\n\n- **Clock window:** the key name contains the minute, such as `rl:user7:29521440`.\n- **Window from the first request:** the key has a TTL, and a new window starts at the next request after the expiry.\n\nIt needs one small key for each user. The weak point is the **boundary burst**. A user can send 100 requests at the end of one window and 100 at the start of the next. The server then gets 200 requests in about one second."
+        },
+        {
+          "id": "r4.2.sub.atomic-expiry",
+          "label": "Atomic count and expiry",
+          "details": "The old recipe has two commands: `INCR key`, and `EXPIRE key 60` if the result is 1. If the client stops between them, the key has no TTL. The counter never starts again, and the user stays blocked.\n\nThese ways do both steps together:\n\n- **`INCREX`** (Redis 8.8): `INCREX rl:user7 UBOUND 100 EX 60 ENX`. `UBOUND` is the limit. `ENX` sets the TTL only if the key has none, so a request does not extend the window. The reply has the new value and the increment. An increment of 0 means \"rejected\".\n- **A Lua script** (topic R3.4), for older servers and other algorithms.\n- **`SET key 0 EX 60 NX` and then `INCR key`** in one `MULTI`.\n\nA rejected `INCREX` changes nothing, also not the TTL. Thus it does not repair an old key that is at the limit and has no TTL. Delete such keys when you change from the old recipe."
+        },
+        {
+          "id": "r4.2.sub.sliding",
+          "label": "Sliding windows",
+          "details": "A **sliding window** always looks back from now, so it has no boundary burst.\n\n- **Log:** a sorted set (topic R2.5) holds one entry for each accepted request, with the time as the score. Remove the old entries with `ZREMRANGEBYSCORE`, count with `ZCARD`, and add the new one with `ZADD`. It is exact, but the memory grows with the limit.\n- **Counter:** keep only the counters of the current and the previous window. The estimate is `previous * overlap + current`. The overlap is the part of the previous window that is still in the last 60 seconds.\n\nExample with a limit of 50: there were 42 requests in the previous minute and 18 in this one, 15 seconds after its start. The estimate is 42 × 0.75 + 18 = 49.5.\n\nThe counter assumes an even rate in the previous window. Bursts can thus pass above the limit, or get a rejection too early."
+        },
+        {
+          "id": "r4.2.sub.buckets",
+          "label": "Token bucket and leaky bucket",
+          "details": "A **token bucket** holds tokens up to a maximum, the **capacity**. New tokens arrive at a constant rate. Each request takes one token, and an empty bucket rejects the request.\n\nThere are two settings: the rate is the average, and the capacity is the largest burst. In Redis, one hash holds the number of tokens and the last refill time. A script calculates the new tokens from the time that passed, so no background job is necessary.\n\nAfter a quiet time, a full bucket accepts the complete capacity at once, and the refill continues. If the capacity is equal to one second of refill, one second can get almost twice the rate.\n\nA **leaky bucket** has two forms:\n\n- **Meter:** the level rises with each request and falls at a constant rate. A full bucket rejects. This is the token bucket seen from the other side.\n- **Queue:** requests wait, and leave at a constant rate. This makes the traffic smooth, but it adds waiting time."
+        },
+        {
+          "id": "r4.2.sub.gcra",
+          "label": "GCRA",
+          "details": "**GCRA** (generic cell rate algorithm) gives the result of a leaky bucket meter, but it stores only one time for each user. This time is the **TAT** (theoretical arrival time): the moment when the next request would arrive at a perfectly even rate.\n\n1. The interval is the period divided by the limit. For 60 requests each minute, it is 1 second.\n2. A request is too early if now is before the TAT minus the permitted burst time. Reject it, and do not change the TAT.\n3. If not, accept it. The new TAT is the later value of now and TAT, plus one interval.\n\nThe same numbers give the exact waiting time for `Retry-After`. In Redis, you need a small Lua script. The normal build of Redis 8.12.2 has no GCRA command. The source contains one, but the default build leaves it out. The command `CL.THROTTLE` is in the separate module redis-cell, which is only in maintenance."
+        },
+        {
+          "id": "r4.2.sub.races-clocks",
+          "label": "Races and clocks",
+          "details": "**Race:** if a server sends `GET`, compares, and then sends `INCR`, other servers can do the same between the two commands. All of them see 99, and all accept. In our test, 50 threads passed 117 to 131 requests with a limit of 100. Make the decision and the write one step: one command or one script.\n\n**Clock:** buckets, sliding windows and GCRA need the current time. Each application server has its own clock, and the clocks are not equal. Call `redis.call('TIME')` in the script, so that all requests use the clock of the Redis server.\n\nThis clock is not perfect. After a failover, the new primary has a different clock. A short jump can accept or reject some requests wrongly.\n\n`INCREX` with `EX` needs no time from the client, because Redis controls the TTL."
+        },
+        {
+          "id": "r4.2.sub.http",
+          "label": "HTTP 429 and headers",
+          "details": "Tell the client that it must wait. The status code **429 Too Many Requests** (RFC 6585) means that the client sent too many requests.\n\n- **`Retry-After`** gives the waiting time in seconds or as a date. It is a standard header.\n- **`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`** are common, but they are not a standard. The meaning of `Reset` is different in different APIs.\n- **`RateLimit` and `RateLimit-Policy`** are in an IETF draft. On 2026-11-20, version 12 was still a draft.\n\nIf all rejected clients come back at the same second, they make a new burst. Ask the clients to add **jitter**, a random part of the waiting time.\n\nSometimes a clear answer helps an attacker. Figma kept the answer 200 for spammers, and silently did not send their messages."
+        },
+        {
+          "id": "r4.2.sub.failure-regions",
+          "label": "Failures and regions",
+          "details": "**What do you do when Redis does not answer?**\n\n- **Fail open:** accept the request. The service continues, but without protection. This is usual for general API limits.\n- **Fail closed:** reject the request. This is safer for login attempts or paid actions, but a Redis failure then stops the service.\n\nIn both cases, set a short timeout. A small limit in the memory of each server is a good second line.\n\n**Several nodes:** in Redis Cluster, each user key is in one slot, so the users spread over the nodes. A script must use keys of one slot. A failover can lose the last counts, because replication is asynchronous. Some users then get a few extra requests.\n\n**Several regions:** one central Redis adds network time to each request. A limit for each region is fast, but a user can use the limit in every region. Systems that add the counts later are fast too, but they react late."
+        },
+        {
+          "id": "r4.2.sub.performance",
+          "label": "Performance",
+          "details": "The limiter runs before each request, so its time is part of each request. One round trip in the same data centre is usually small, but the slowest cases count too.\n\n- **Hot key:** a global limit, or one very large customer, sends all checks to one key on one node. More nodes do not help. `HOTKEYS` (Redis 8.6) finds such keys. Divide the limit into several keys, or count locally first.\n- **Local pre-limit:** if Redis rejected a user until a known time, the server can remember this and not ask again. During an attack, this removes most calls.\n- **Batches:** each server counts locally and reports to Redis each 100 milliseconds, for example. The limit is then not exact.\n\nSee the concern below for the terms and the best practices."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r4.2.link.smudge",
+            "title": "Visualizing algorithms for rate limiting",
+            "url": "https://smudge.ai/blog/ratelimit-algorithms",
+            "source": "smudge.ai blog",
+            "type": "interactive",
+            "date": "2024-05-15",
+            "visual": "interactive",
+            "about": "The best start. Small live timelines show fixed windows, sliding windows and token buckets, and you can add requests with a button. It also names the examples of GitHub, Cloudflare and Stripe. It has no Redis commands and no GCRA.",
+            "covers": [
+              "Fixed window",
+              "Sliding windows",
+              "Token bucket and leaky bucket"
+            ]
+          },
+          {
+            "id": "r4.2.link.sircar",
+            "title": "Rate Limiting Algorithms: Interactive Visual Guide & Python Implementations",
+            "url": "https://ratelimit.arunavasircar.com/",
+            "source": "Arunava Sircar",
+            "type": "interactive",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "interactive",
+            "about": "Five demos with settings that you can change, also for the leaky bucket as a queue. Short Python code is under each demo. The code is for one process, not for Redis. One section marks the `X-RateLimit` headers as standard, but the questions on the same page correctly say that they are not. The RFC number for the new headers is wrong.",
+            "covers": [
+              "Fixed window",
+              "Sliding windows",
+              "Token bucket and leaky bucket",
+              "HTTP 429 and headers"
+            ]
+          },
+          {
+            "id": "r4.2.link.mdn-429",
+            "title": "429 Too Many Requests",
+            "url": "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/429",
+            "source": "MDN Web Docs",
+            "type": "reference",
+            "date": "2026-06-22",
+            "visual": "",
+            "about": "A one-page reference with an example response and `Retry-After`. It does not cover the headers for the remaining quota.",
+            "covers": [
+              "HTTP 429 and headers"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r4.2.link.increx",
+            "title": "INCREX",
+            "url": "https://redis.io/docs/latest/commands/increx/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The command page with a section on the window counter. Read the options `UBOUND`, `ENX` and `SATURATE`. It also explains why two regions with active-active replication can go above the limit. It covers only counters, not buckets.",
+            "covers": [
+              "Fixed window",
+              "Atomic count and expiry",
+              "Failures and regions"
+            ]
+          },
+          {
+            "id": "r4.2.link.redis-py-guide",
+            "title": "Token bucket rate limiter with Redis and redis-py",
+            "url": "https://redis.io/docs/latest/develop/use-cases/rate-limiter/redis-py/",
+            "source": "Redis docs",
+            "type": "tutorial",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "Lua scripts for five algorithms and a comparison table. The main token bucket script takes the time from the client and sets no TTL. The other time-based scripts on the page use `TIME`. The sliding window counter script builds key names that are not in `KEYS`. It does not cover `INCREX` or GCRA.",
+            "covers": [
+              "Atomic count and expiry",
+              "Sliding windows",
+              "Token bucket and leaky bucket",
+              "Races and clocks",
+              "HTTP 429 and headers"
+            ]
+          },
+          {
+            "id": "r4.2.link.stripe",
+            "title": "Scaling your API with rate limiters",
+            "url": "https://stripe.com/blog/rate-limiters",
+            "source": "Stripe blog (Paul Tarjan)",
+            "type": "article",
+            "date": "2017-03-30",
+            "visual": "diagram",
+            "about": "Four kinds of limits that Stripe uses, for example for requests that run at the same time. It says why errors must fail open, and how to test a new limit without blocking. It gives no measured result, so it is not in the blog section.",
+            "covers": [
+              "Token bucket and leaky bucket",
+              "Failures and regions"
+            ]
+          },
+          {
+            "id": "r4.2.link.figma",
+            "title": "An alternative approach to rate limiting",
+            "url": "https://www.figma.com/blog/an-alternative-approach-to-rate-limiting/",
+            "source": "Figma blog (Nikrad Mahdi)",
+            "type": "article",
+            "date": "2017-04-12",
+            "visual": "diagram",
+            "about": "Clear pictures of the race condition, the boundary burst and the log in a sorted set. Figma then used 60 small counters in one hash. The memory numbers (20 MB and 2.4 MB) are estimates, not measurements. It avoids Lua, so do not copy the race of the token bucket.",
+            "covers": [
+              "Fixed window",
+              "Sliding windows",
+              "Races and clocks",
+              "HTTP 429 and headers"
+            ]
+          },
+          {
+            "id": "r4.2.link.github",
+            "title": "How we scaled the GitHub API with a sharded, replicated rate limiter in Redis",
+            "url": "https://blog.github.com/engineering/infrastructure/how-we-scaled-github-api-sharded-replicated-rate-limiter-redis/",
+            "source": "GitHub Engineering",
+            "type": "article",
+            "date": "2021-04-05",
+            "visual": "",
+            "about": "Two real bugs after a move to Redis. The reset time changed by one second. Rejected clients still saw their full quota in the headers. Topic R3.4 uses the same post for its scripts. It does not compare algorithms.",
+            "covers": [
+              "HTTP 429 and headers",
+              "Atomic count and expiry",
+              "Failures and regions"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r4.2.link.measured",
+            "title": "How Redis rate limiters fail under load, measured",
+            "url": "https://dev.to/trynayash/how-redis-rate-limiters-fail-under-load-measured-2dn2",
+            "source": "DEV Community (Yash Suthar)",
+            "type": "article",
+            "date": "2026-10-19",
+            "visual": "",
+            "about": "Short results of 3853 test runs with eight limiters. It measures the race, `WATCH` with many retries, the largest burst of each algorithm, and clocks that differ. The author builds a rate limit product. The full data is on Zenodo, and the course author did not repeat the tests.",
+            "covers": [
+              "Races and clocks",
+              "Fixed window",
+              "Sliding windows",
+              "Token bucket and leaky bucket"
+            ]
+          },
+          {
+            "id": "r4.2.link.brandur",
+            "title": "Rate Limiting, Cells, and GCRA",
+            "url": "https://brandur.org/rate-limiting",
+            "source": "Brandur Leach",
+            "type": "article",
+            "date": "2015-09-18",
+            "visual": "diagram",
+            "about": "The classic explanation of GCRA, with a timeline for an accepted and a rejected request. It also recommends the clock of Redis. It has no Lua code; the author links to a Go library.",
+            "covers": [
+              "GCRA",
+              "Token bucket and leaky bucket",
+              "Races and clocks"
+            ]
+          },
+          {
+            "id": "r4.2.link.cloudflare",
+            "title": "How we built rate limiting capable of scaling to millions of domains",
+            "url": "https://blog.cloudflare.com/counting-things-a-lot-of-different-things/",
+            "source": "Cloudflare blog (Julien Desgats)",
+            "type": "article",
+            "date": "2017-06-07",
+            "visual": "diagram",
+            "about": "The source of the sliding window counter with two numbers. In 400 million requests, 0.003% got a wrong decision. It also shows how servers remember a blocked client. Cloudflare used Twemcache here, not Redis, so it is not in the blog section.",
+            "covers": [
+              "Sliding windows",
+              "Performance",
+              "Failures and regions"
+            ]
+          },
+          {
+            "id": "r4.2.link.redis-cell",
+            "title": "redis-cell",
+            "url": "https://github.com/brandur/redis-cell",
+            "source": "GitHub (Brandur Leach)",
+            "type": "repo",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The README of the module with `CL.THROTTLE`, which runs GCRA as one command. The reply has the values for the HTTP headers. The author says that it is in \"best effort\" maintenance. The Docker image of Redis does not contain it.",
+            "covers": [
+              "GCRA",
+              "HTTP 429 and headers"
+            ]
+          }
+        ],
+        "more": [
+          {
+            "id": "r4.2.link.ietf",
+            "title": "RateLimit header fields for HTTP",
+            "url": "https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/",
+            "source": "IETF (draft 12)",
+            "type": "reference",
+            "date": "2026-11-20",
+            "visual": "",
+            "about": "The draft for the headers `RateLimit` and `RateLimit-Policy`. It is not a finished standard, so names and rules can change. Read section 7 for the behaviour of clients.",
+            "covers": [
+              "HTTP 429 and headers"
+            ]
+          }
+        ],
+        "notRecommended": []
+      },
+      "blogs": [
+        {
+          "id": "r4.2.blog.uber-grl",
+          "title": "Uber's Rate Limiting System",
+          "url": "https://www.uber.com/us/en/blog/ubers-rate-limiting-system/",
+          "company": "Uber",
+          "source": "Uber Engineering Blog",
+          "date": "2026-02-12",
+          "problem": "Many teams had their own limiters, often with counters in Redis. Each request needed one more network call. For all services, the team expected to need hundreds of Redis clusters.",
+          "change": "Uber moved the decision into the service mesh, the proxies between its services. Each proxy counts locally and reports the counts. Controllers send back a part of the requests to drop. The final design has no call to Redis in the request.",
+          "result": "On important API endpoints, the median latency fell by about 1 ms. The P99.5 latency fell from several hundred milliseconds to tens of milliseconds, up to 90% less. The price is a delay: a limit can react 2 to 3 seconds late.",
+          "covers": [
+            "Performance",
+            "Failures and regions"
+          ]
+        },
+        {
+          "id": "r4.2.blog.databricks",
+          "title": "High Performance Ratelimiting at Databricks",
+          "url": "https://www.databricks.com/blog/high-performance-ratelimiting-databricks",
+          "company": "Databricks",
+          "source": "Databricks Engineering Blog",
+          "date": "2025-09-11",
+          "problem": "A gateway called a rate limit service, and one Redis instance stored the counts. A check could need two network calls. In one cloud, the P99 network latency was 10 to 20 ms. Redis was also a single point of failure.",
+          "change": "Clients now count locally and report in batches, for example each 100 ms. The service divides the counters over its own servers and keeps them in memory, with a token bucket. Before this step, a Lua script wrote the batches to Redis.",
+          "result": "The tail latency became up to 10 times better in some cases. This is the result of batches and in-memory counters together. In exchange, a client can go over its limit for a short time; the post names 5% as an example target.",
+          "covers": [
+            "Performance",
+            "Failures and regions",
+            "Token bucket and leaky bucket"
+          ]
+        }
+      ],
+      "choose": {
+        "when": [
+          {
+            "text": "Several servers must share one limit.",
+            "why": "A counter in one process does not see the requests on the other servers."
+          },
+          {
+            "text": "The limit protects an expensive or fragile part, such as a payment provider.",
+            "why": "It is cheaper to reject early than to overload the part."
+          },
+          {
+            "text": "The limit must be near exact for each user or API key.",
+            "why": "One atomic step in Redis gives the same answer to all servers."
+          },
+          {
+            "text": "The service already uses Redis in the same data centre.",
+            "why": "The check then costs one short round trip, and there is no new system."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "The service has one process, or a rough limit is sufficient.",
+            "why": "A counter in memory is faster and cannot fail separately."
+          },
+          {
+            "text": "You want to stop a large network attack.",
+            "why": "The traffic already reached your servers. Use a CDN (content delivery network) or a firewall before them."
+          },
+          {
+            "text": "Every request goes through one global limit at a very high rate.",
+            "why": "All checks go to one key. Use local counting with batches."
+          },
+          {
+            "text": "The number is a bill or a contract, not a protection.",
+            "why": "Redis can lose the last counts in a failover. Keep such numbers in a database."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "Fixed window with `INCREX`",
+            "chooseWhen": "You want the simplest limit, and the server is Redis 8.8 or later.",
+            "avoidWhen": "A double burst at the window boundary can hurt the service."
+          },
+          {
+            "option": "Sliding window log",
+            "chooseWhen": "The limit is small and must be exact, for example 5 login attempts.",
+            "avoidWhen": "Limits are high. Each accepted request uses memory."
+          },
+          {
+            "option": "Sliding window counter",
+            "chooseWhen": "You want a general API limit with little memory and no large boundary burst.",
+            "avoidWhen": "You need an exact count, or the traffic comes in strong bursts."
+          },
+          {
+            "option": "Token bucket",
+            "chooseWhen": "Short bursts are welcome, but the average must stay under a rate.",
+            "avoidWhen": "The service cannot carry the burst and the refill together."
+          },
+          {
+            "option": "Leaky bucket as a queue",
+            "chooseWhen": "The next system needs an even rate, and requests can wait.",
+            "avoidWhen": "Users wait for the answer, so extra waiting time is bad."
+          },
+          {
+            "option": "GCRA",
+            "chooseWhen": "You have many keys, and you want an exact `Retry-After`.",
+            "avoidWhen": "The team needs an algorithm that is easy to explain."
+          }
+        ]
+      },
+      "concerns": [
+        {
+          "id": "r4.2.con.performance",
+          "label": "Performance",
+          "terms": [
+            {
+              "term": "round trip",
+              "text": "One request to Redis and its reply. The limiter adds at least one to each request."
+            },
+            {
+              "term": "hot key",
+              "text": "One key that gets a very large part of the traffic, such as a global counter."
+            },
+            {
+              "term": "local pre-limit",
+              "text": "A small check in the memory of the application server before the call to Redis."
+            },
+            {
+              "term": "overshoot",
+              "text": "The number of accepted requests above the limit."
+            },
+            {
+              "term": "fail open",
+              "text": "To accept requests when the limiter does not work."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r4.2.bp.one-round-trip",
+              "text": "Do the check in one round trip, with `INCREX` or one script.",
+              "why": "Two calls double the waiting time and open a race.",
+              "whyNot": "No safe exception for the decision itself. A separate read for a dashboard is fine."
+            },
+            {
+              "id": "r4.2.bp.short-timeout",
+              "text": "Set a short timeout for the limiter, and decide before if it fails open or closed.",
+              "why": "Without this, a slow Redis makes each request slow.",
+              "whyNot": "For login and payment limits, fail closed or use a strict local limit."
+            },
+            {
+              "id": "r4.2.bp.remember-blocked",
+              "text": "Remember a blocked user locally until the reset time.",
+              "why": "During an attack, most calls are for users that are already blocked.",
+              "whyNot": "Do not do this if an administrator must unblock a user at once. Use a short time then."
+            },
+            {
+              "id": "r4.2.bp.ttl-everywhere",
+              "text": "Give each limiter key a TTL that is a little longer than its window.",
+              "why": "Limiters create one key for each user or address. Without a TTL, the memory grows without end.",
+              "whyNot": "With `INCREX ... EX ... ENX`, the TTL is the window itself, so do not make it longer. A bucket has no window: use at least the time of a full refill."
+            },
+            {
+              "id": "r4.2.bp.shadow-first",
+              "text": "Run a new limit first without rejecting, and log what it would reject.",
+              "why": "A wrong limit blocks good customers. Stripe recommends this step.",
+              "whyNot": "During an attack, you can start immediately. Watch the rejected requests closely."
+            }
+          ],
+          "links": [
+            {
+              "id": "r4.2.link.hotkeys",
+              "title": "HOTKEYS",
+              "url": "https://redis.io/docs/latest/commands/hotkeys/",
+              "source": "Redis docs",
+              "type": "reference",
+              "date": "current docs (checked 2026-12-22)",
+              "visual": "",
+              "about": "How to find hot keys on a running server (Redis 8.6). You start the tracking, read the top keys by CPU time and network bytes, and stop. It needs a direct connection to one node. It does not say how to fix a hot key.",
+              "covers": [
+                "Performance"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r4.2.q.fixed-boundary",
+          "q": "A fixed window has a limit of 100 requests each minute. Why can the server get 200 requests in one second?",
+          "a": "The counter starts again at each new window. A client can send 100 requests in the last half second of one window. Then it sends 100 more in the first half second of the next window. Both windows are correct, but the service sees 200 requests in about one second. A sliding window or GCRA prevents this. A second, smaller limit for each second also makes the burst smaller."
+        },
+        {
+          "id": "r4.2.q.lost-expire",
+          "q": "What goes wrong if your code runs `INCR` and then `EXPIRE` in two separate calls?",
+          "a": "If the process stops or the network fails between the calls, the key has no TTL. The counter then only grows. After the limit, the user is blocked forever, or until somebody deletes the key. Use one atomic step: `INCREX` with `EX` and `ENX`, or a Lua script. For old keys, check `TTL`; the reply `-1` shows the problem."
+        },
+        {
+          "id": "r4.2.q.enx",
+          "q": "In `INCREX rl:7 UBOUND 100 EX 60 ENX`, what does `ENX` do, and what happens without it?",
+          "a": "`ENX` sets the expiry only if the key has no TTL. The window thus starts with the first request and ends 60 seconds later. Without `ENX`, each accepted request sets the TTL to 60 seconds again. An active user then never gets a new window before the limit, although the rate is low. A rejected request does not change the TTL in either case. So the window would end 60 seconds after the last accepted request."
+        },
+        {
+          "id": "r4.2.q.race",
+          "q": "Two servers read the counter 99, and the limit is 100. What happens, and how do you prevent it?",
+          "a": "Both servers see that one more request is permitted, and both accept. The counter becomes 101. With many parallel requests, the error is much larger. The reason is the gap between the read and the write. Put both into one atomic step, such as `INCREX` or a Lua script. `WATCH` also works, but on a busy key it causes many retries."
+        },
+        {
+          "id": "r4.2.q.token-sliding",
+          "q": "When do you choose a token bucket, and when a sliding window?",
+          "a": "Choose a token bucket when short bursts are normal and welcome. An example is a page that sends 20 requests when it opens. The capacity limits the burst, and the refill rate limits the average. Choose a sliding window when the service permits at most N requests in any window. The log form is exact but needs memory for each request. The counter form needs two numbers and is an estimate."
+        },
+        {
+          "id": "r4.2.q.clock",
+          "q": "A token bucket script gets the current time from the application servers. What can go wrong?",
+          "a": "The clocks of the servers are not equal. A server with a fast clock adds tokens too early. The next server with a slow clock then calculates a negative time, and the script can remove tokens. Good requests get a rejection. Use `redis.call('TIME')` in the script, so that all calls share one clock. Also change a negative time to zero, because the clock can jump after a failover."
+        },
+        {
+          "id": "r4.2.q.redis-down",
+          "q": "Redis is down. Does your rate limiter accept or reject the requests?",
+          "a": "It depends on what the limit protects.\n\n- **Fail open** for general API limits. A short time without limits is better than a complete outage.\n- **Fail closed** for actions where one extra attempt is dangerous, such as password checks.\n- In both cases, use a short timeout, so that requests do not wait for Redis.\n- A simple limit in the memory of each server gives some protection until Redis is back.\n\nSend an alarm, because a limiter that fails open is easy to miss."
+        },
+        {
+          "id": "r4.2.q.global-hot",
+          "q": "You must limit one API to 1 million requests each second for all users together. Why is one Redis key a problem?",
+          "a": "All checks go to one key, and thus to one node and one main thread. More nodes in the cluster do not help, because a key is in only one slot. You can divide the limit into several keys, and each server uses one of them. A better way for this rate is local counting: each server counts in memory and sends the sum in batches. The limit is then less exact, and it reacts a little late. Uber and Databricks both moved in this direction."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r4.2.pr.increx",
+          "task": "Run `DEL rl:u1`. Then run `INCREX rl:u1 UBOUND 3 EX 60 ENX` four times. Run `TTL rl:u1`. Then make a key that is at its limit and has no TTL: `SET rl:u3 3`. Run `INCREX rl:u3 UBOUND 3 EX 60 ENX`, and then `TTL rl:u3`.",
+          "check": "The first three replies are arrays with the values 1 and 1, 2 and 1, 3 and 1. The fourth reply is 3 and 0, which means \"rejected\". `TTL rl:u1` is less than or equal to 60. For `rl:u3`, the reply is 3 and 0, and the TTL is still `(integer) -1`. This user stays blocked until you delete the key."
+        },
+        {
+          "id": "r4.2.pr.boundary",
+          "task": "Write a Python script for a limit of 100 requests in 5 seconds with `INCREX`. Start with `DEL rl:edge`. Send 1 request, wait 4.5 seconds, and send 99 requests. Wait 0.6 seconds, and send 150 more. Count the accepted requests after the first wait, and measure the time.",
+          "check": "The script accepts 99 requests before the boundary and 100 after it. That is 199 requests in less than 1 second, with a limit of 100 in 5 seconds."
+        },
+        {
+          "id": "r4.2.pr.race",
+          "task": "Write a Python script with 50 threads that start together, and give each thread 10 requests. The limit is 100. Version 1 reads with `GET rl:race`, compares, and then runs `INCR rl:race`. Version 2 uses `INCREX rl:race UBOUND 100 EX 60 ENX`. Delete the key before each run, and count the accepted requests.",
+          "check": "Version 1 usually accepts more than 100 requests. In our runs it accepted 117 to 131. Version 2 accepts exactly 100 in each run."
+        },
+        {
+          "id": "r4.2.pr.sliding-log",
+          "task": "Run `DEL log:u1`. Then run this script four times in less than 10 seconds. The limit is 3 requests in 10 seconds.\n\n`EVAL \"local t=redis.call('TIME') local now=t[1]*1000000+t[2] redis.call('ZREMRANGEBYSCORE',KEYS[1],'-inf',now-ARGV[2]*1000000) if redis.call('ZCARD',KEYS[1])>=tonumber(ARGV[1]) then return 0 end redis.call('ZADD',KEYS[1],now,now) redis.call('EXPIRE',KEYS[1],ARGV[2]) return 1\" 1 log:u1 3 10`\n\nRun `ZCARD log:u1`. Wait 10 seconds, and run the script again.",
+          "check": "The replies are `(integer) 1` three times, and then `(integer) 0`. `ZCARD` returns 3, because the script does not store the rejected request. After 10 seconds, the script returns `(integer) 1` again."
+        }
+      ]
+    },
+    {
+      "id": "r4.3",
+      "title": "Distributed locks",
+      "before": [
+        "r3.4",
+        "r3.3"
+      ],
+      "plain": "A distributed lock is like the only key of a meeting room. Who has the key can use the room. This key has a timer: after some minutes the door opens for the next person, also if somebody is still inside.",
+      "subtopics": [
+        {
+          "id": "r4.3.sub.purpose",
+          "label": "What a lock protects",
+          "details": "A **distributed lock** lets only one process at a time do a piece of work, also when the processes run on different computers.\n\nBefore you choose a lock, ask what happens if two processes hold it at the same time:\n\n- **Efficiency:** the same work runs twice. You lose some time or money, for example a report is calculated two times.\n- **Correctness:** the data becomes wrong, for example a payment runs twice or a file is damaged.\n\nA simple Redis lock is good for efficiency. For correctness, the lock alone is not sufficient, because each lock with a time limit can have two holders for a short time. The protected system must then also check the writes. The sections about pauses and fencing tokens show why."
+        },
+        {
+          "id": "r4.3.sub.acquire-release",
+          "label": "Taking and releasing a lock",
+          "details": "Take the lock with one command: `SET lock:report <token> NX PX 30000`.\n\n- `NX` writes only if the key does not exist. The reply is `OK`, or nil if another process has the lock.\n- `PX 30000` is the time limit. If the holder crashes, the lock ends by itself. A lock with a time limit is also called a **lease**.\n- The **token** is a random value, different for each attempt. It shows who holds the lock.\n\n**Release only your own lock.** Your lock can expire while you work, and another process can take it. A plain `DEL` then deletes the lock of the other process. Compare and delete in one step:\n\n- From Redis 8.4: `DELEX lock:report IFEQ <token>`. The reply is 1 (deleted) or 0 (not your lock).\n- On older servers: a Lua script with `GET`, a comparison and `DEL`.\n\nIf the lock is busy, wait a short random time before the next attempt, and limit the total waiting time."
+        },
+        {
+          "id": "r4.3.sub.extend",
+          "label": "Extending a lock",
+          "details": "It is hard to choose the time limit. If it is too short, the lock ends during the work. If it is too long, all others wait after a crash.\n\nA solution is a short limit that the holder **extends** while it works. A background task that does this is called a **watchdog**. The extension must check the token:\n\n- From Redis 8.4: `SET lock:report <token> IFEQ <token> PX 30000`. The reply is nil if the lock is not yours.\n- On older servers: a Lua script with `GET`, a comparison and `PEXPIRE`.\n\nIf the extension fails, stop the work immediately. The lock is lost, and another process can have it.\n\nThe watchdog runs in the same process as the work. If the process stops for a while, the watchdog stops too. Also set a maximum total time, so that a program that hangs does not keep the lock forever."
+        },
+        {
+          "id": "r4.3.sub.pauses",
+          "label": "Long pauses",
+          "details": "A process can stop for longer than the time limit and not know it. Causes are garbage collection, a virtual machine that moves to another host, a slow disk, or a full CPU.\n\n1. Client A takes the lock for 10 seconds.\n2. Client A stops for 15 seconds. The lock expires.\n3. Client B takes the lock and writes.\n4. Client A continues at the next line and writes too. It overwrites the work of client B.\n\n**A check before the write does not solve this.** The pause can come between the check and the write. The write request can also wait in the network, and arrive after the lock ended.\n\nThis problem is not special to Redis. It exists for each lock with a time limit, also in ZooKeeper and etcd."
+        },
+        {
+          "id": "r4.3.sub.fencing",
+          "label": "Fencing tokens",
+          "details": "A **fencing token** is a number that grows each time somebody takes the lock. The holder sends it with each write. The storage remembers the highest number that it saw, and rejects a write with a lower number.\n\nIn the example of the pauses, client A has token 33 and client B has 34. Client B writes first. When client A wakes up, its write with 33 is rejected.\n\n- The random token of a Redis lock is **not** a fencing token, because it has no order.\n- You can make a number with `INCR lock:report:fence` in the same script that takes the lock. In Redis Cluster, both keys need the same hash tag. A failover can lose the last increment, so a number can come twice.\n- ZooKeeper has the `zxid` and etcd has the revision. Both only grow.\n\nThe storage must help. In SQL, this can be `UPDATE ... SET last_token = 34 WHERE last_token <= 34`. The `<=` lets the holder write more than once. An external service without such a check cannot use fencing."
+        },
+        {
+          "id": "r4.3.sub.redlock",
+          "label": "Redlock",
+          "details": "**Redlock** is an algorithm for a lock on several independent Redis servers, usually five. They are all primaries, and there is no replication between them.\n\n1. Read the current time.\n2. Send `SET key token NX PX ttl` to all servers, with a short timeout for each one.\n3. Calculate the time that this took. You have the lock if a majority (3 of 5) replied `OK` and there is time left.\n4. The valid time is the time limit, minus the elapsed time, minus a small part for **clock drift**. Clock drift means that clocks do not run at exactly the same speed.\n5. If you did not get the majority, release the lock on all servers.\n\nA majority is also called a **quorum**. Two clients cannot both have 3 of 5 servers at the same time. Two servers can fail, and the lock still works.\n\nA server that restarts without its data can break this rule. It must stay off for longer than the longest time limit, or write each change to the disk with `appendfsync always`."
+        },
+        {
+          "id": "r4.3.sub.debate",
+          "label": "The Redlock debate",
+          "details": "In February 2016, two experts wrote about the safety of Redlock. Read both texts.\n\n**Martin Kleppmann** (researcher of distributed systems) says that Redlock is \"neither fish nor fowl\":\n\n- For efficiency, one Redis server is sufficient, and five are too expensive.\n- For correctness, it is not safe. It depends on limited delays, limited pauses and correct clocks. It also gives no fencing token.\n- He recommends a consensus system such as ZooKeeper, with fencing tokens.\n\n**Salvatore Sanfilippo** (antirez, the creator of Redis) does not agree:\n\n- Pauses after you got the lock are a problem of all locks with a time limit. Redlock checks the time again after the majority, so delays before that do no harm.\n- Processes only need to measure time at about the same speed.\n- If the storage can check tokens in order, you often do not need a strong lock.\n\nThey agree on one point: a jump of the system clock is a risk. Redis 8.12.2 still uses the system clock for expiry. The Redis docs now link to both texts and recommend fencing tokens."
+        },
+        {
+          "id": "r4.3.sub.alternatives",
+          "label": "Alternatives and libraries",
+          "details": "Often you can work without a separate lock:\n\n- **Idempotency:** make a second run harmless. For example, a unique key in the database stops a second payment with the same ID.\n- **Database locks:** `SELECT ... FOR UPDATE` locks a row until the transaction ends. PostgreSQL also has **advisory locks**, which lock a number that you choose. The lock and the data are in one system.\n- **Consensus systems:** in ZooKeeper and etcd, a majority of the servers agrees on each change, so a failover does not lose a lock.\n\nLibraries for Redis locks:\n\n- **redis-py:** `r.lock(\"lock:report\", timeout=30)` uses a random token and Lua scripts. Without `timeout`, the lock never expires. It has `extend()`, but no watchdog and no Redlock.\n- **Redisson** (Java): `RLock` has a watchdog with 30 seconds, if you set no lease time. `RFencedLock` also returns a fencing token. The `RedLock` class of Redisson is deprecated."
+        },
+        {
+          "id": "r4.3.sub.ha",
+          "label": "Replication and high availability",
+          "details": "A lock on one Redis server disappears when that server stops. A replica helps only a little, because replication is **asynchronous**. The primary replies before the replica has the data.\n\n1. Client A gets the lock from the primary.\n2. The primary stops before the lock reaches the replica.\n3. The replica becomes the new primary. It has no lock.\n4. Client B gets the same lock.\n\n`WAIT 1 100` waits up to 100 milliseconds until one replica has the write. Check the reply: 0 means that no replica confirmed it, so release the lock. This makes the loss less probable, but it does not exclude it. A replica without the write can still become the primary.\n\nRedisson checks the replicas in a similar way by default. If they do not confirm within 1 second, it releases the lock. A restart without persistence also loses all locks. See the concern below for the terms and the best practices."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r4.3.link.docs",
+            "title": "Distributed Locks with Redis",
+            "url": "https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The official page for the simple lock, `DELEX`, the failover problem and the full Redlock algorithm. Read the disclaimer at the end about fencing tokens and clocks. It has no diagram, and the safety part is long.",
+            "covers": [
+              "Taking and releasing a lock",
+              "Extending a lock",
+              "Redlock",
+              "Fencing tokens",
+              "Replication and high availability"
+            ]
+          },
+          {
+            "id": "r4.3.link.visual",
+            "title": "Distributed Locks and Fencing Tokens",
+            "url": "https://giaicuuthegioi.com/visualization/DistributedLock.html",
+            "source": "Algorithm & Systems Visualizations",
+            "type": "interactive",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "interactive",
+            "about": "A step animation with three clients, one Redis key and one database. Run the demos \"GC pause, no fencing\" and then the one with fencing. It also shows why a plain `DEL` is wrong. The text below it is clear. It covers Redlock only in one paragraph.",
+            "covers": [
+              "Taking and releasing a lock",
+              "Long pauses",
+              "Fencing tokens"
+            ]
+          },
+          {
+            "id": "r4.3.link.video",
+            "title": "Distributed Locking Explained: Redis, etcd & Fencing Tokens",
+            "url": "https://www.youtube.com/watch?v=m3Y5lYNvYIg",
+            "source": "Real STEM (YouTube)",
+            "type": "video",
+            "date": "2026-11-15",
+            "visual": "video",
+            "about": "A summary of 97 seconds about pauses, leases and fencing tokens. The course author read the title and the description, but did not watch the video. The description does not name Redlock.",
+            "covers": [
+              "Long pauses",
+              "Fencing tokens"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r4.3.link.kleppmann",
+            "title": "How to do distributed locking",
+            "url": "https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html",
+            "source": "Martin Kleppmann",
+            "type": "article",
+            "date": "2016-02-08",
+            "visual": "diagram",
+            "about": "The most important article for this topic. Two diagrams show the pause problem and the fencing token. Then it explains why the author does not trust Redlock. Read the reply of antirez next, because this is one side of the debate.",
+            "covers": [
+              "What a lock protects",
+              "Long pauses",
+              "Fencing tokens",
+              "The Redlock debate"
+            ]
+          },
+          {
+            "id": "r4.3.link.antirez",
+            "title": "Is Redlock safe?",
+            "url": "https://antirez.com/news/101",
+            "source": "antirez (Salvatore Sanfilippo)",
+            "type": "article",
+            "date": "2016-02-09",
+            "visual": "",
+            "about": "The reply of the creator of Redis, point by point. It explains the second time check of Redlock and why fencing is not always possible. It announces a change to a monotonic clock, but Redis 8.12.2 still uses the system clock for expiry.",
+            "covers": [
+              "The Redlock debate",
+              "Redlock"
+            ]
+          },
+          {
+            "id": "r4.3.link.long-wang",
+            "title": "Redis Distributed Locks: Fine for Efficiency, Not Enough for Correctness",
+            "url": "https://wanglong.cv/articles/redis-distributed-lock-pitfalls/",
+            "source": "Long Wang (personal blog)",
+            "type": "article",
+            "date": "2026-07-15",
+            "visual": "",
+            "about": "A modern summary with `DELEX`, the watchdog and failover. It explains clearly why a watchdog does not help during a pause. It is an opinion article, without measurements.",
+            "covers": [
+              "What a lock protects",
+              "Extending a lock",
+              "Long pauses",
+              "Replication and high availability"
+            ]
+          },
+          {
+            "id": "r4.3.link.redis-py",
+            "title": "Lock",
+            "url": "https://redis.readthedocs.io/en/stable/lock.html",
+            "source": "redis-py docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The `Lock` class: the time limit, `extend()`, `owned()`, and the error `LockNotOwnedError`. The first part explains what a time limit does not protect. It does not cover Redlock.",
+            "covers": [
+              "Alternatives and libraries",
+              "Taking and releasing a lock",
+              "Extending a lock"
+            ]
+          },
+          {
+            "id": "r4.3.link.redisson",
+            "title": "Locks and synchronizers",
+            "url": "https://redisson.pro/docs/data-and-services/locks-and-synchronizers/",
+            "source": "Redisson docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "The Java locks with a watchdog, the check of the replicas, and `RFencedLock` with a token. A diagram shows the lost lock after a failover. The page also says why its `RedLock` class is deprecated. The text is from the maker of the product, so read its safety claims with care.",
+            "covers": [
+              "Alternatives and libraries",
+              "Extending a lock",
+              "Fencing tokens",
+              "Replication and high availability"
+            ]
+          },
+          {
+            "id": "r4.3.link.postgres",
+            "title": "Explicit Locking",
+            "url": "https://www.postgresql.org/docs/current/explicit-locking.html",
+            "source": "PostgreSQL docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "Read section 13.3.2 on row locks and section 13.3.5 on advisory locks. It also explains deadlocks. It does not compare these locks with Redis.",
+            "covers": [
+              "Alternatives and libraries"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r4.3.link.jepsen-etcd",
+            "title": "Jepsen: etcd 3.4.3",
+            "url": "https://jepsen.io/analyses/etcd-3.4.3",
+            "source": "Jepsen (Kyle Kingsbury)",
+            "type": "article",
+            "date": "2020-01-30",
+            "visual": "",
+            "about": "A test which shows that locks of a consensus system also have two holders sometimes. With 2-second leases and pauses, the test lost about 18% of the updates. Read section 3.2. It tests an old version of etcd, not Redis.",
+            "covers": [
+              "Long pauses",
+              "Fencing tokens",
+              "Alternatives and libraries"
+            ]
+          },
+          {
+            "id": "r4.3.link.etcd-why",
+            "title": "etcd versus other key-value stores",
+            "url": "https://etcd.io/docs/v3.6/learning/why/",
+            "source": "etcd docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "Read the notes on the usage of lock and lease. The etcd team says that a lease alone does not guarantee mutual exclusion, and that the revision is the fencing token. The page prefers etcd, and it says so.",
+            "covers": [
+              "Fencing tokens",
+              "Alternatives and libraries"
+            ]
+          },
+          {
+            "id": "r4.3.link.zookeeper",
+            "title": "ZooKeeper Recipes and Solutions",
+            "url": "https://zookeeper.apache.org/doc/r3.9.4/recipes.html",
+            "source": "Apache ZooKeeper docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The steps for a lock with ordered nodes that disappear when the client session ends. Each waiting client watches only the node before it. It needs basic knowledge of ZooKeeper, and it does not explain fencing.",
+            "covers": [
+              "Alternatives and libraries"
+            ]
+          }
+        ],
+        "more": [],
+        "notRecommended": []
+      },
+      "blogs": [],
+      "choose": {
+        "when": [
+          {
+            "text": "Double work is only a waste, for example two servers build the same cache entry.",
+            "why": "One Redis key is fast and simple, and a rare second run does no harm."
+          },
+          {
+            "text": "The work is short compared with the time limit.",
+            "why": "The lock then seldom expires during the work."
+          },
+          {
+            "text": "The protected system checks a fencing token or a version.",
+            "why": "A late write is rejected, so the lock only reduces conflicts."
+          },
+          {
+            "text": "Redis is already in use, and the work does not belong to one database.",
+            "why": "You need no new system for a scheduled job or a call to an external service."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "Two holders at the same time cause wrong data or a double payment.",
+            "why": "Failover, pauses and clock jumps can all give two holders."
+          },
+          {
+            "text": "All protected data is in one SQL database.",
+            "why": "A row lock or a unique key is safer, and it is part of the transaction."
+          },
+          {
+            "text": "One atomic command or script can do the work in Redis.",
+            "why": "`INCR`, `SET` with `IFEQ` or a Lua script needs no lock."
+          },
+          {
+            "text": "The work takes hours, or its length is unknown.",
+            "why": "You need a watchdog, and a crash of the holder stays hidden longer. A job queue fits better."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "One Redis key with a token",
+            "chooseWhen": "The lock is for efficiency, and a rare double run is acceptable.",
+            "avoidWhen": "A double run damages data."
+          },
+          {
+            "option": "Redlock",
+            "chooseWhen": "The lock must survive the failure of a server, and you accept the timing assumptions.",
+            "avoidWhen": "You need proof of correctness, or you cannot operate five independent servers."
+          },
+          {
+            "option": "Row lock or advisory lock in the database",
+            "chooseWhen": "The data is in the same database, and the work is short.",
+            "avoidWhen": "The work is long. An open transaction holds a connection and blocks others."
+          },
+          {
+            "option": "ZooKeeper or etcd",
+            "chooseWhen": "Correctness is important, and the storage can check the fencing token.",
+            "avoidWhen": "Nobody can operate one more cluster, or you need very many locks each second."
+          },
+          {
+            "option": "Idempotency with a unique key",
+            "chooseWhen": "You can detect a second run, for example with a payment ID.",
+            "avoidWhen": "The action has no ID, or an external system cannot detect repeats."
+          },
+          {
+            "option": "Optimistic check with a version",
+            "chooseWhen": "Conflicts are rare, and a repeat is cheap.",
+            "avoidWhen": "Many processes change the same record all the time."
+          }
+        ]
+      },
+      "concerns": [
+        {
+          "id": "r4.3.con.ha",
+          "label": "Replication and high availability",
+          "terms": [
+            {
+              "term": "asynchronous replication",
+              "text": "The primary replies to the client before its replicas have the write."
+            },
+            {
+              "term": "failover",
+              "text": "A replica becomes the new primary after the old one stops."
+            },
+            {
+              "term": "lease",
+              "text": "A lock with a time limit. It ends by itself if the holder does not extend it."
+            },
+            {
+              "term": "quorum",
+              "text": "The smallest number of servers that must agree, usually more than half."
+            },
+            {
+              "term": "clock drift",
+              "text": "The small difference in speed between two clocks."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r4.3.bp.random-token",
+              "text": "Use a new random token for each lock, and release with compare and delete.",
+              "why": "A plain `DEL` can delete the lock of another process after your lock expired.",
+              "whyNot": "No safe exception. `DELEX` or a short script costs no extra round trip."
+            },
+            {
+              "id": "r4.3.bp.always-ttl",
+              "text": "Set a time limit on each lock, also with a library.",
+              "why": "Without a limit, a crash of the holder blocks everybody until a person deletes the key. The default of redis-py has no limit.",
+              "whyNot": "If a watchdog extends the lock, the limit can be short. There is no safe case without a limit."
+            },
+            {
+              "id": "r4.3.bp.fence-writes",
+              "text": "If correctness matters, let the storage reject old tokens or versions.",
+              "why": "No lock with a time limit can stop a late write from a process that was asleep.",
+              "whyNot": "If the work is only for efficiency, the extra check is not necessary."
+            },
+            {
+              "id": "r4.3.bp.assume-loss",
+              "text": "Write down for each lock what happens when two processes hold it.",
+              "why": "A failover can lose a lock that Redis already confirmed. The team must know if this is acceptable.",
+              "whyNot": "For a lock in a test or a small tool, one comment in the code is sufficient."
+            },
+            {
+              "id": "r4.3.bp.noeviction-locks",
+              "text": "Keep locks on a Redis server that does not evict keys.",
+              "why": "With a policy such as `allkeys-lru`, Redis can delete a lock when the memory is full.",
+              "whyNot": "For efficiency locks, a shared cache server can be acceptable, because a lost lock only costs time."
+            }
+          ],
+          "links": [
+            {
+              "id": "r4.3.link.wait",
+              "title": "WAIT",
+              "url": "https://redis.io/docs/latest/commands/wait/",
+              "source": "Redis docs",
+              "type": "reference",
+              "date": "current docs (checked 2026-12-22)",
+              "visual": "",
+              "about": "How to wait until replicas have a write. Read the section on consistency: `WAIT` makes data loss less probable, but it does not make Redis strongly consistent. It has no example with a lock.",
+              "covers": [
+                "Replication and high availability"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r4.3.q.nx-px",
+          "q": "Why do you take a lock with `SET key token NX PX 30000`, and not with `SETNX` and `EXPIRE`?",
+          "a": "With two commands, the process can stop after `SETNX` and before `EXPIRE`. The lock then has no time limit, and nobody can take it again. `SET` with `NX` and `PX` does both in one atomic step. The random token is also important. It shows who holds the lock, so that only the holder releases it."
+        },
+        {
+          "id": "r4.3.q.plain-del",
+          "q": "What goes wrong if you release a lock with a plain `DEL`?",
+          "a": "Client A works longer than the time limit, so its lock expires. Client B takes the lock. Then client A finishes and runs `DEL`, which deletes the lock of client B. Client C can now take the lock while client B still works. Use `DELEX key IFEQ token`, or a Lua script that compares the token and deletes the key. `GET` and then `DEL` as two commands is not safe, because the lock can change between them."
+        },
+        {
+          "id": "r4.3.q.efficiency-correctness",
+          "q": "What is the difference between a lock for efficiency and a lock for correctness?",
+          "a": "A lock for efficiency prevents double work. If it fails, you only lose time or money, for example one more email. A lock for correctness protects data. If it fails, the data is wrong or lost. For the first kind, one Redis key is a good choice. For the second kind, you need a check in the storage, such as a fencing token, a version or a transaction."
+        },
+        {
+          "id": "r4.3.q.pause",
+          "q": "The holder of a lock stops for longer than the time limit and then continues. What can happen, and how do you protect the data?",
+          "a": "Redis deletes the lock, and another client takes it and writes. The first client does not know this, and it writes too. A check of the lock before the write does not help, because the pause can come after the check. A watchdog does not help, because it stops with the process. A fencing token helps: the storage saw a higher number and rejects the late write. A version check or a transaction in the database has the same effect."
+        },
+        {
+          "id": "r4.3.q.failover",
+          "q": "Redis has one primary and one replica with automatic failover. Can two clients get the same lock?",
+          "a": "Yes. Replication is asynchronous, so the primary confirms the lock before the replica has it. If the primary stops at this moment, the replica becomes the primary without the lock. A second client can then take it. `WAIT` makes this less probable, but not impossible. Redlock avoids it with several independent servers and a majority."
+        },
+        {
+          "id": "r4.3.q.redlock-steps",
+          "q": "How does Redlock decide that a client has the lock?",
+          "a": "The client sends the same key and random token to all servers, for example five. It needs `OK` from a majority, so from at least three. It measures the time for these requests. The lock is valid only if the time limit minus this time, minus a small part for clock drift, is more than zero. If not, the client releases the lock on all servers. Then it waits a random time and tries again."
+        },
+        {
+          "id": "r4.3.q.debate",
+          "q": "Is Redlock safe? Give both sides of the debate.",
+          "a": "- **Kleppmann:** it is not safe for correctness. A clock jump or a long pause can give two holders, and Redlock has no fencing tokens. For efficiency, one server is sufficient.\n- **antirez:** a pause after the lock was taken is a problem of all locks with a time limit. Redlock checks the time after it gets the majority. It needs only clocks that run at about the same speed.\n- **Common point:** jumps of the system clock are a risk.\n\nA good answer names the use case. If a double run is only a waste, a simple lock is sufficient. If it damages data, use a check in the storage, with any lock."
+        },
+        {
+          "id": "r4.3.q.no-lock",
+          "q": "A job must charge each customer only once. A colleague wants a Redis lock. What do you recommend?",
+          "a": "Do not depend only on the lock, because a failover or a pause can give two holders. Give each charge an ID, such as the customer and the month. Store it in the database with a unique constraint, and send it to the payment provider as an idempotency key. A second attempt then fails or returns the first result. A Redis lock can still be useful to prevent most double work."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r4.3.pr.token",
+          "task": "Run `DEL lock:r`. Then run these commands in order:\n\n1. `SET lock:r A NX PX 60000`\n2. `SET lock:r B NX PX 60000`\n3. `DELEX lock:r IFEQ B`\n4. `SET lock:r A IFEQ A PX 90000`\n5. `PTTL lock:r`\n6. `DELEX lock:r IFEQ A`\n7. `SET lock:r A IFEQ A PX 90000`",
+          "check": "The replies are `OK`, `(nil)`, `(integer) 0`, `OK`, a number between 60000 and 90000, `(integer) 1`, and `(nil)`. Client B cannot release the lock of client A. In step 4, client A extends its own lock. In step 7, the lock is gone, so the extension fails and does not make a new lock."
+        },
+        {
+          "id": "r4.3.pr.fencing",
+          "task": "Play the pause problem in `redis-cli`. First run `DEL lock:f lock:f:fence file:f`.\n\n1. Client A: run `SET lock:f A NX PX 3000`, then `INCR lock:f:fence`. Wait 4 seconds.\n2. Client B: run `SET lock:f B NX PX 60000`, then `INCR lock:f:fence`.\n3. Client B writes with token 2:\n\n`EVAL \"local seen=tonumber(redis.call('HGET',KEYS[1],'token') or 0) if tonumber(ARGV[1])<seen then return redis.error_reply('STALE token') end redis.call('HSET',KEYS[1],'token',ARGV[1],'value',ARGV[2]) return 'OK'\" 1 file:f 2 from-B`\n\n4. Client A wakes up. Run the same script with the last arguments `1 file:f 1 from-A`.\n5. Run `HGET file:f value`.",
+          "check": "`INCR` returns 1 for client A and 2 for client B. The write of client B returns `\"OK\"`. The write of client A returns `(error) STALE token`. The value is still `\"from-B\"`."
+        },
+        {
+          "id": "r4.3.pr.redis-py",
+          "task": "Write a Python script with redis-py. Delete `lock:job`. Lock `a` is `r.lock('lock:job', timeout=2)`, and lock `b` is `r.lock('lock:job', timeout=30, blocking=False)`.\n\nCall `a.acquire()` and `b.acquire()`. Sleep 3 seconds, and call `b.acquire()` again. Print `a.owned()`, call `a.release()` and catch the error. Then print `b.owned()`.",
+          "check": "`a.acquire()` returns `True`. The first `b.acquire()` returns `False`, and the second returns `True`. `a.owned()` is `False`, and `a.release()` raises `LockNotOwnedError`. `b.owned()` is still `True`, so client `a` did not delete the lock of `b`."
+        },
+        {
+          "id": "r4.3.pr.failover",
+          "task": "Lose a lock in a failover. Start two servers, and wait 10 seconds:\n\n`docker network create lock-net`\n`docker run -d --name lock-a --network lock-net redis:8.12.2`\n`docker run -d --name lock-b --network lock-net redis:8.12.2 redis-server --replicaof lock-a 6379`\n\n1. Run `docker exec lock-b redis-cli INFO replication`. Continue when `master_link_status` is `up`.\n2. Cut the replica off: `docker network disconnect lock-net lock-b`.\n3. Client A: `docker exec lock-a redis-cli SET lock:x A NX PX 600000`.\n4. Stop the primary: `docker stop lock-a`.\n5. Make the replica the primary: `docker exec lock-b redis-cli REPLICAOF NO ONE`.\n6. Client B: `docker exec lock-b redis-cli SET lock:x B NX PX 600000`.\n\nThen clean up: `docker rm -f lock-a lock-b` and `docker network rm lock-net`.",
+          "check": "Step 3 and step 6 both print `OK`. Two clients hold the same lock, although neither one made an error. The first lock did not reach the replica before the failover."
+        }
+      ]
+    },
+    {
+      "id": "r4.4",
+      "title": "Sessions, leaderboards and counters",
+      "before": [
+        "r2.2",
+        "r2.5"
+      ],
+      "plain": "A session is like a coat check: you keep a small ticket, and the staff keep your coat. A leaderboard is the results board of a race, and a counter is the click counter at a door. Redis is good at all three, because many servers can read and change the same small data quickly.",
+      "subtopics": [
+        {
+          "id": "r4.4.sub.session-store",
+          "label": "Session store",
+          "details": "A **session** is the data that a server keeps about one logged-in browser: the user ID, the cart, the language. The browser holds only a random **session ID** in a cookie. The app uses the ID to find the key `session:<id>` in Redis. Thus each app server can answer each request.\n\n- **Hash:** the usual choice. You read or change one field, and `HINCRBY` works on a counter.\n- **String with JSON:** simple, and many libraries do this. Each change writes the full session. Two requests at the same time can overwrite each other.\n- **JSON type:** for nested data with changes to single paths.\n\nKeep a session small, because the app reads it on almost each request. Put the profile and the orders in the database."
+        },
+        {
+          "id": "r4.4.sub.sliding-expiry",
+          "label": "Sliding expiry",
+          "details": "With a **sliding expiry**, each request starts the timer again, so only an inactive session ends.\n\n- **String:** `GETEX session:<id> EX 1800` reads and sets the TTL in one command.\n- **Hash:** send `HGETALL` and `EXPIRE` in one `MULTI` transaction.\n- **`HGETEX` and `HSETEX`** set the TTL of the named **fields**, not of the key. A later `HSET` of a new field has no TTL, so the key can stay forever.\n\n**A ghost session** is a second risk. If the session expires during a request, a plain `HSET` creates a new key without a user and without a TTL. `HSETEX <key> FXX KEEPTTL FIELDS 1 cart 3` writes only if the named field exists.\n\nTo save writes, renew the TTL only when a part of it is used, for example half. Also store `created_at` and enforce an **absolute timeout**. A sliding expiry alone never ends an active session, also not a stolen one."
+        },
+        {
+          "id": "r4.4.sub.security-logout",
+          "label": "Session security and logout",
+          "details": "A person who has the session ID is the user. Protect it:\n\n- Make it with a secure random generator. OWASP requires at least 64 bits of entropy (randomness), and at least 128 bits if you make your own ID.\n- Use a cookie with `HttpOnly`, `Secure`, and `SameSite=Lax` or `SameSite=Strict`.\n- Make a new ID after each login or change of rights, and delete the old session. Refuse an ID that your server did not create. This stops **session fixation**, where an attacker gives the victim a known ID.\n- Key names show in `MONITOR` and in the slow log. You can use a hash of the ID in the key name.\n\n**Logout** deletes the key; it is not enough to delete the cookie. For **log out all devices**, keep a set `user:<id>:sessions` with the session IDs. Read it, delete each session, then delete the set. Redis 8.12 can expire single set members with `SEXPIRE`, so old IDs leave the set. With a sliding expiry, renew the TTL of the member together with the session. `SADD` of an existing member keeps the old TTL.\n\nA login during this work can escape the deletion. A **session version** closes this gap: store a number for the user and in each session, and refuse a session with an old number."
+        },
+        {
+          "id": "r4.4.sub.lost-sessions",
+          "label": "Lost and evicted sessions",
+          "details": "If the key is gone, the user must log in again, and an unsaved cart is lost. Common causes:\n\n- **Crash:** with the default configuration, Redis saves only RDB snapshots. A clean restart writes a snapshot first, so the sessions stay. A crash loses the changes since the last snapshot.\n- **Failover:** replication is asynchronous, so the new primary can miss the last writes. A deleted session can also come back, because the logout was one of these writes.\n- **Eviction:** the `allkeys-*` policies can remove each key. The `volatile-*` policies remove only keys with a TTL, and sessions have a TTL.\n\nDo not share one instance between sessions and a large cache. Give the sessions their own instance with enough memory, `noeviction` and an alert. With `noeviction`, a full Redis keeps the current sessions. It refuses new logins and also session changes with `HSET` or `HSETEX`. `GETEX` and `EXPIRE` still work, so active users stay logged in.\n\n`BLESS SET <key> NO-EVICT` (Redis 8.12) stops only the eviction of a key. The key still expires by its TTL, and a crash can still lose it. Use it for a few important keys. If blessed keys block eviction, memory can grow to 1.25 times `maxmemory` before writes fail."
+        },
+        {
+          "id": "r4.4.sub.board-updates",
+          "label": "Leaderboard updates and ranks",
+          "details": "A leaderboard is a sorted set with the points as the score. Topic r2.5 has the commands. First decide what a new result means:\n\n- **Best score counts:** `ZADD board GT 1200 player:42`. A lower or late result changes nothing, so a retry is safe.\n- **Points add up:** `ZINCRBY board 50 player:42`. A retry adds the points again, so you need an event ID (see the counter patterns).\n\nOne results page normally needs three reads:\n\n1. **Top N:** `ZRANGE board 0 9 REV WITHSCORES`. It is the same for all users, so you can cache it for a second.\n2. **My rank:** `ZREVRANK board player:42 WITHSCORE`, plus 1.\n3. **My neighbours:** for rank `r`, `ZRANGE board r-2 r+2 REV`. Do not let the start go below 0, because a negative index counts from the end.\n\nIf equal scores must share a place, use `ZCOUNT board (<score> +inf` plus 1 and not `ZREVRANK`."
+        },
+        {
+          "id": "r4.4.sub.ties-periods",
+          "label": "Ties and time boards",
+          "details": "**Ties:** Redis orders equal scores by the bytes of the member name. To put the first player on top, make a **composite score** from the points and the time that remains:\n\n`score = points * 10^7 + (9999999 - seconds since the season start)`\n\nA score is exact only up to 2^53, which is about 9.007 * 10^15. This formula thus holds 900 million points and a season of 115 days. `GT` still works. `ZINCRBY` does not, because the time part must also change: use a Lua script.\n\n**Time boards:** use one key for each day, such as `board:{chess}:2026-12-22`. `ZUNIONSTORE` adds the days into a week.\n\n- The daily keys must live longer than the week. The result key has no TTL after each `ZUNIONSTORE`, so set it again.\n- `AGGREGATE SUM` adds points, and `AGGREGATE MAX` keeps the best day. Do not add composite scores, because the time parts add up too.\n- In a cluster, the `{chess}` part keeps the keys in one slot."
+        },
+        {
+          "id": "r4.4.sub.large-boards",
+          "label": "Large boards",
+          "details": "One board is one key on one node. This is enough for many games. Measure your board with `MEMORY USAGE` before you split it.\n\nIf one node cannot take the writes or the memory, there are three ways:\n\n- **Shards by player:** a hash of the player ID selects one of N sorted sets. For a rank, add the `ZCOUNT` of higher scores from all shards. For the top 100, read 100 from each shard and merge them. Writes scale, but reads touch all shards.\n- **Shards by score range:** the rank is the size of the higher ranges plus the rank in your range. A player who changes range needs a remove and an add in two keys. Most players often sit in one range.\n- **Exact top, approximate rest:** keep the best 100,000 players in a sorted set. Count the other players in score buckets, and show \"top 30%\"."
+        },
+        {
+          "id": "r4.4.sub.counters",
+          "label": "Counter patterns",
+          "details": "`INCR` is atomic. The patterns below solve the problems around it:\n\n- **Time buckets:** one key for each hour or day. `INCREX views:p1:2026-12-22 EX 604800 ENX` (Redis 8.8) counts and sets the TTL only if there is none.\n- **Hash counters:** one hash with a field for each counter of an object.\n- **Sharded counters:** for a hot key in a cluster, add to one of N keys, such as `likes:7:s3`. A read sums all N. On one node this does not help, because the same main thread runs all commands. There, add up counts in the app and send one `INCRBY`.\n- **Unique visitors:** a HyperLogLog for each day uses up to 12 KB, with a standard error of 0.81%. `PFCOUNT` on several days gives the union. In a cluster, these keys must be in one slot.\n- **Write-behind:** count in Redis, and write the totals to the database in batches. A crash of Redis can lose the counts since the last batch. If the job crashes after the database write and before the `DEL`, the batch counts twice. Write a batch ID in the same database transaction, and refuse a repeated ID.\n- **Idempotent counting:** a retry must not count twice. In one Lua script, run `SET event:<id> 1 NX EX 86400`, and add only if it returned OK. In a cluster, the event key and the counter must be in one slot, so give them the same hash tag."
+        },
+        {
+          "id": "r4.4.sub.data-modelling",
+          "label": "Data modelling",
+          "details": "The three patterns share one question: what does one key hold, and when does it disappear? Put the owner and the period in the key name, and give each temporary key a TTL. Decide before the launch which data you can lose. The concern below has the terms and the best practices."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r4.4.link.session-store-docs",
+            "title": "Redis session store",
+            "url": "https://redis.io/docs/latest/develop/use-cases/session-store/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "A short page on why sessions need a shared store. It compares sticky sessions and a relational database with Redis, and it names the commands and libraries. An animation shows one user on two servers. It has no code and does not discuss eviction or JWT.",
+            "covers": [
+              "Session store",
+              "Sliding expiry"
+            ]
+          },
+          {
+            "id": "r4.4.link.session-jwt-video",
+            "title": "Session Vs JWT: The Differences You May Not Know!",
+            "url": "https://www.youtube.com/watch?v=fyTxwIa-1U0",
+            "source": "ByteByteGo on YouTube",
+            "type": "video",
+            "date": "2024-07-23",
+            "visual": "video",
+            "about": "A video of 7 minutes. Its chapters cover the session flow, the JWT flow, signing algorithms, security, refresh tokens and a comparison. This description comes from the chapter list. It is not about Redis commands.",
+            "covers": [
+              "Session store",
+              "Session security and logout"
+            ]
+          },
+          {
+            "id": "r4.4.link.aws-leaderboard",
+            "title": "Build a real-time gaming leaderboard with Amazon ElastiCache for Redis",
+            "url": "https://aws.amazon.com/blogs/database/building-a-real-time-gaming-leaderboard-with-amazon-elasticache-for-redis/",
+            "source": "AWS Database Blog",
+            "type": "article",
+            "date": "2019-06-25 (reviewed 2024-04)",
+            "visual": "",
+            "about": "It shows why a rank is slow in SQL, and then builds the same board with a sorted set. It is a good start for updates, the top list and ranks. It is from the vendor of the service, and it uses older commands such as `ZREVRANGE`.",
+            "covers": [
+              "Leaderboard updates and ranks"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r4.4.link.owasp-session",
+            "title": "Session Management Cheat Sheet",
+            "url": "https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html",
+            "source": "OWASP",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The standard checklist for session IDs, cookies, renewal, logout, and idle and absolute timeouts. Read the parts on entropy, on renewal after a change of rights, and on expiration. It is independent of the store, so it does not name Redis commands.",
+            "covers": [
+              "Session security and logout",
+              "Sliding expiry"
+            ]
+          },
+          {
+            "id": "r4.4.link.hgetex-cmd",
+            "title": "HGETEX",
+            "url": "https://redis.io/docs/latest/commands/hgetex/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The reference for reading hash fields and changing their TTL in one command. Note that the TTL belongs to the fields. It does not warn about a session that has some fields with a TTL and some without.",
+            "covers": [
+              "Sliding expiry"
+            ]
+          },
+          {
+            "id": "r4.4.link.sexpire-cmd",
+            "title": "SEXPIRE",
+            "url": "https://redis.io/docs/latest/commands/sexpire/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The reference for the TTL of one set member, new in Redis 8.12. It covers the conditions `NX`, `XX`, `GT` and `LT` and the replies. It does not show the list of sessions of a user, but the command fits that use.",
+            "covers": [
+              "Session security and logout"
+            ]
+          },
+          {
+            "id": "r4.4.link.board-50m",
+            "title": "Design a Live Leaderboard for 50M Players: Sorted Sets, Rank Queries, Sharded Tops",
+            "url": "https://dev.to/gabrielanhaia/design-a-live-leaderboard-for-50m-players-sorted-sets-rank-queries-sharded-tops-mbe",
+            "source": "Gabriel Anhaia on DEV",
+            "type": "article",
+            "date": "2026-11-02",
+            "visual": "",
+            "about": "A clear path from one sorted set to shards by player, shards by score, and score buckets. It has a composite score with a correct bit budget, and Python code for a rank over 16 shards. The load numbers are assumptions, and the site marks the text as AI-assisted. It describes the skiplist, not the btree of Redis 8.12.",
+            "covers": [
+              "Leaderboard updates and ranks",
+              "Ties and time boards",
+              "Large boards"
+            ]
+          },
+          {
+            "id": "r4.4.link.distributed-counter",
+            "title": "Design a Distributed Counter: Views, Likes, and the Hot Key You Forgot",
+            "url": "https://dev.to/gabrielanhaia/design-a-distributed-counter-views-likes-and-the-hot-key-you-forgot-bg3",
+            "source": "Gabriel Anhaia on DEV",
+            "type": "article",
+            "date": "2026-05-23",
+            "visual": "",
+            "about": "It explains sharded counters, the choice of the number of shards, hot key detection, and batches in the app. The throughput numbers have no source, so do not quote them. It does not cover retries that count twice.",
+            "covers": [
+              "Counter patterns"
+            ]
+          },
+          {
+            "id": "r4.4.link.spring-session",
+            "title": "Redis Configurations",
+            "url": "https://docs.spring.io/spring-session/reference/configuration/redis.html",
+            "source": "Spring Session docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The settings of a common Java library. Read the choice between the simple and the indexed repository: only the indexed one can find all sessions of a user. It also has a warning about expiry events in a cluster. The code is Java only.",
+            "covers": [
+              "Session store",
+              "Session security and logout"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r4.4.link.reddit-views",
+            "title": "View Counting at Reddit",
+            "url": "https://web.archive.org/web/20180218114639/https://redditblog.com/2017/05/24/view-counting-at-reddit/",
+            "source": "Reddit (web archive copy)",
+            "type": "article",
+            "date": "2017-05-24",
+            "visual": "",
+            "about": "The design of a unique view counter. Kafka brings the events, and one service marks with a flag which views count, for example not the repeats. A second service adds the counted views to one HyperLogLog for each post. Batches of 10 seconds go to Cassandra. It gives a memory estimate, but no measured production result.",
+            "covers": [
+              "Counter patterns"
+            ]
+          },
+          {
+            "id": "r4.4.link.eviction-docs",
+            "title": "Key eviction",
+            "url": "https://redis.io/docs/latest/develop/reference/eviction/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The reference for `maxmemory`, all eviction policies and `BLESS` in Redis 8.12. Read which policies select only keys with a TTL. Also read how much memory protected keys can use above the limit. It does not discuss sessions as a use case.",
+            "covers": [
+              "Lost and evicted sessions"
+            ]
+          },
+          {
+            "id": "r4.4.link.stop-jwt",
+            "title": "Stop using JWTs",
+            "url": "https://gist.github.com/samsch/0d1f3d3b4745d778f78b230cf6061452",
+            "source": "samsch on GitHub",
+            "type": "article",
+            "date": "last active 2026-11-24",
+            "visual": "",
+            "about": "A strong opinion against JWT for browser sessions, with links to the longer arguments. Use it to learn one side of the debate. It names single sign-on as a reasonable use of JWT, but it does not discuss short tokens between many services. In a comment, the author says that Redis is unnecessary if the normal database is fast enough.",
+            "covers": [
+              "Session store",
+              "Session security and logout"
+            ]
+          }
+        ],
+        "more": [
+          {
+            "id": "r4.4.link.connect-redis",
+            "title": "connect-redis",
+            "url": "https://github.com/tj/connect-redis",
+            "source": "connect-redis on GitHub",
+            "type": "repo",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The README of the session store for Express. It shows real defaults: the key prefix `sess:`, a TTL of one day without a cookie date, and JSON in a string. It does not explain logout from all devices.",
+            "covers": [
+              "Session store",
+              "Sliding expiry"
+            ]
+          },
+          {
+            "id": "r4.4.link.increx-cmd",
+            "title": "INCREX",
+            "url": "https://redis.io/docs/latest/commands/increx/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The reference for the counter command of Redis 8.8, with limits, a TTL and `ENX`. It replaces the pair `INCR` and `EXPIRE` for time buckets. It does not cover sharded counters.",
+            "covers": [
+              "Counter patterns"
+            ]
+          }
+        ],
+        "notRecommended": [
+          {
+            "id": "r4.4.link.fraction-ties",
+            "title": "How to Handle Tie-Breaking in Redis Leaderboards",
+            "url": "https://oneuptime.com/blog/post/2026-03-31-redis-leaderboard-tie-breaking/view",
+            "source": "OneUptime blog",
+            "type": "article",
+            "date": "2026-03-31",
+            "visual": "",
+            "about": "It shows three ways to order equal scores, with Python code.",
+            "covers": [
+              "Ties and time boards"
+            ],
+            "reason": "The main method adds the time as a fraction, divided by 10^15. A double cannot hold it: at 1,000 points, it separates only times that are about 2 minutes apart. The error grows with the points. Use whole numbers below 2^53."
+          }
+        ]
+      },
+      "blogs": [
+        {
+          "id": "r4.4.blog.probo-leaderboard",
+          "title": "Blazing Fast Leaderboards using Redis",
+          "url": "https://web.archive.org/web/20250122200402/https://engineering.probo.in/blazing-fast-leaderboards-using-redis-f48ba26ae4d6?gi=1a0ef9c01ca3",
+          "company": "Probo",
+          "source": "Probo Engineering (web archive copy)",
+          "date": "2022-12-01",
+          "problem": "Probo calculated the leaderboard with MySQL queries over all trades. With close to 1 million users, a page took up to 30 seconds. After an event, many users opened the board, and the CPU of the database went to 100%.",
+          "change": "The team calculated the profits before the request and stored them in one sorted set for each event. `ZREVRANGE` reads a page. `ZCOUNT` of higher profits gives the rank, so that users with equal profit share a place. MySQL stays as the fallback.",
+          "result": "The total API time went from more than 30 seconds to less than 50 milliseconds. The team first tried precalculated profits in MySQL, but this did not reach the goal. Most of the remaining time gets image URLs and user names. The post also reports `ZCOUNT` times of up to 180 milliseconds during many writes, and slow first loads with 5 million users.",
+          "covers": [
+            "Leaderboard updates and ranks"
+          ]
+        },
+        {
+          "id": "r4.4.blog.hootsuite-sessions",
+          "title": "Moving Millions of User Sessions from MySQL to Redis",
+          "url": "https://web.archive.org/web/20210925022058/https://medium.com/hootsuite-engineering/moving-millions-of-user-sessions-from-mysql-to-redis-ce709a4e93e9",
+          "company": "Hootsuite",
+          "source": "Hootsuite Engineering (web archive copy)",
+          "date": "2015-07-07",
+          "problem": "Hootsuite kept sessions in MySQL with Memcached in front. The loss of one Memcached node could overload MySQL, and some write locks froze the cluster. Then all users were logged out. In the first tests with Redis, the PHP client phpredis had tens of timeouts per second at 5,300 requests per second. The client Predis was worse.",
+          "change": "The team moved the sessions to Redis on Amazon ElastiCache, which can have replicas in several zones. It wrote to both systems first, then read from Redis for one week, and then stopped the old system. The proxy Twemproxy on each web server shared the connections to Redis.",
+          "result": "The migration had no downtime. The post reports 100% uptime of the session store in the 9 months after it. Twemproxy removed almost all timeouts, and the team saw none after it also turned off the proxy log. Memory use was stable at 5 GB, because sessions expire.",
+          "covers": [
+            "Session store",
+            "Lost and evicted sessions"
+          ]
+        }
+      ],
+      "choose": {
+        "when": [
+          {
+            "text": "Several app servers handle the requests of one user.",
+            "why": "All servers read the same session, so a load balancer can use any server."
+          },
+          {
+            "text": "You must end a session at once, for example after a stolen password.",
+            "why": "The server deletes one key, and the next request fails."
+          },
+          {
+            "text": "Session data changes often, for example a cart.",
+            "why": "The change is one small write, and the cookie stays the same."
+          },
+          {
+            "text": "You need a list of active devices, or a limit on them.",
+            "why": "A set for each user holds the session IDs."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "You have one small app, and its database has free capacity.",
+            "why": "A session table needs no second system to operate."
+          },
+          {
+            "text": "Many separate services must check the identity without a call to a central store.",
+            "why": "Each service can check the signature of a short JWT locally."
+          },
+          {
+            "text": "The session holds data that you must not lose.",
+            "why": "A default Redis can lose recent writes. Keep such data in the database."
+          },
+          {
+            "text": "Your Redis is a cache that evicts keys, and you cannot run a second instance.",
+            "why": "Eviction can then log out users before their timeout."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "Server session in Redis",
+            "chooseWhen": "Many servers, fast reads, and logout that works at once.",
+            "avoidWhen": "No team can operate Redis, or a loss of sessions is not acceptable."
+          },
+          {
+            "option": "JWT (a signed token that holds the user data)",
+            "chooseWhen": "Short access between services, with a life of minutes and a separate refresh token.",
+            "avoidWhen": "You need logout at once. A server cannot take back a valid JWT without a list of blocked tokens, and that list is state again."
+          },
+          {
+            "option": "Sticky sessions (the load balancer sends a user to one server)",
+            "chooseWhen": "An old app keeps sessions in local memory, and you cannot change it.",
+            "avoidWhen": "Servers restart often. Each restart loses the sessions of that server."
+          },
+          {
+            "option": "Sessions in the database",
+            "chooseWhen": "Load is moderate, and you want one system and durable sessions.",
+            "avoidWhen": "Session reads use a large part of the database capacity."
+          }
+        ]
+      },
+      "concerns": [
+        {
+          "id": "r4.4.con.data-modelling",
+          "label": "Data modelling",
+          "terms": [
+            {
+              "term": "secondary index",
+              "text": "A second key that finds other keys, such as the set of session IDs of one user."
+            },
+            {
+              "term": "idle timeout",
+              "text": "The time without a request after which a session ends."
+            },
+            {
+              "term": "absolute timeout",
+              "text": "The maximum life of a session, also if the user is active."
+            },
+            {
+              "term": "composite score",
+              "text": "One number that holds the points and a tie rule."
+            },
+            {
+              "term": "write-behind",
+              "text": "The app writes to Redis first, and a job writes to the database later."
+            },
+            {
+              "term": "idempotent",
+              "text": "A second run of the same operation does not change the result."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r4.4.bp.ttl-on-key",
+              "text": "Set the TTL on the session key, and check it with `TTL` in a test.",
+              "why": "A session without a TTL stays forever. It uses memory, and it stays valid for an attacker.",
+              "whyNot": "A field TTL is useful for one short secret in the session, such as a login code. The key still needs its own TTL."
+            },
+            {
+              "id": "r4.4.bp.absolute-timeout",
+              "text": "Store the creation time, and end each session after a fixed maximum.",
+              "why": "A thief can keep a stolen session active for as long as the TTL slides.",
+              "whyNot": "A long maximum is acceptable for a low-risk app. For high-risk actions, ask for the password again."
+            },
+            {
+              "id": "r4.4.bp.separate-instance",
+              "text": "Run sessions and the cache on separate Redis instances.",
+              "why": "The eviction policy is one setting for the full instance. A cache needs eviction, and sessions do not.",
+              "whyNot": "A small site can use one instance with enough memory. Then set an alert on `evicted_keys`."
+            },
+            {
+              "id": "r4.4.bp.exact-composite",
+              "text": "Calculate the largest composite score, and keep it below 2^53.",
+              "why": "Above this limit, the last digits can change, and the tie rule can fail without an error.",
+              "whyNot": "If ties do not matter, store only the points. This is simpler, and `ZINCRBY` works."
+            },
+            {
+              "id": "r4.4.bp.rebuild",
+              "text": "Keep the source events in the database, and test how to build the board again.",
+              "why": "A lost key then costs minutes, not the results of the season.",
+              "whyNot": "A counter for a small hint, such as \"5 people look at this\", needs no source."
+            }
+          ],
+          "links": [
+            {
+              "id": "r4.4.link.session-py",
+              "title": "Redis session store with redis-py",
+              "url": "https://redis.io/docs/latest/develop/use-cases/session-store/redis-py/",
+              "source": "Redis docs",
+              "type": "tutorial",
+              "date": "current docs (checked 2026-12-22)",
+              "visual": "",
+              "about": "A full session store in Python with one hash for each session. It covers the data model, reserved fields, key prefixes, the cookie and a demo page. Its `WATCH` loop prevents ghost sessions. Logout from all devices is outside its scope, and it has no absolute timeout.",
+              "covers": [
+                "Data modelling",
+                "Session store",
+                "Sliding expiry"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r4.4.q.why-redis-session",
+          "q": "Why do teams keep sessions in Redis and not in the memory of the app server?",
+          "a": "With local memory, only one server knows the user. The load balancer must then send each request of the user to that server. A restart of the server logs out its users.\n\nWith Redis, all servers read the same key, so any server can answer. The TTL removes inactive sessions without a cleanup job. The cost is one more network call for each request, and one more system that must be available."
+        },
+        {
+          "id": "r4.4.q.hgetex-session",
+          "q": "A team stores sessions in a hash and renews them with `HGETEX`. What goes wrong?",
+          "a": "`HGETEX` sets the TTL of the fields that it names, not the TTL of the key. If the key has its own TTL, the session ends at that time, although the user is active. If the key has no TTL, a field that a later `HSET` adds has no TTL either. The hash then stays in memory after the other fields expire. Use `EXPIRE` on the key, in one transaction with the read."
+        },
+        {
+          "id": "r4.4.q.logout-all",
+          "q": "How do you build \"log out all devices\"?",
+          "a": "- At login, add the session ID to the set `user:<id>:sessions`.\n- For the logout, read the set, delete each session key, and delete the set.\n- Remove old IDs: use `SEXPIRE` on Redis 8.12, or a sorted set with the expiry time as the score. With a sliding expiry, renew this time together with the session.\n- A login at the same moment can escape. Add a session version for the user, and compare it on each request.\n- In a cluster, the session keys are in different slots, so delete them with separate commands."
+        },
+        {
+          "id": "r4.4.q.sessions-evicted",
+          "q": "Users report random logouts, but no server restarted. What do you check?",
+          "a": "Look at `evicted_keys` in `INFO stats`. If it grows, Redis removes keys to free memory. Then check `maxmemory-policy`. A `volatile-*` policy selects only keys with a TTL, so it selects sessions and not the permanent keys.\n\nMove the sessions to their own instance, or give it more memory. Also check for a failover in the log, and check that the app renews the TTL on each request type."
+        },
+        {
+          "id": "r4.4.q.jwt-or-session",
+          "q": "When do you choose a JWT and not a session in Redis?",
+          "a": "A JWT is good when many services must check a user without a call to a central store. Each service checks the signature locally.\n\nThe weak point is logout. A JWT stays valid until it expires, also after the user logs out. Thus teams use a life of some minutes and a refresh token that the server can delete. If you add a list of blocked tokens, you have server state again. For one web app with a browser, a normal session is simpler."
+        },
+        {
+          "id": "r4.4.q.tie-break",
+          "q": "Two players have 500 points. How do you put the player who was first on top?",
+          "a": "Use one score that holds both rules: `points * 10^7 + (9999999 - seconds since the start)`. The earlier player has the larger remainder, so `REV` puts this player first.\n\nCheck the range: the result must stay below 2^53. Use whole numbers, because a small fraction loses its digits next to a large score. `ZADD GT` still works. `ZINCRBY` does not update the time part, so a Lua script must read, calculate and write the score."
+        },
+        {
+          "id": "r4.4.q.counter-retry",
+          "q": "What goes wrong if a client retries `ZINCRBY` or `INCR` after a timeout?",
+          "a": "A timeout does not tell you if Redis ran the command. If only the reply was lost, the retry adds the points a second time. `INCR` is atomic, but it is not idempotent.\n\nGive each event an ID. A Lua script runs `SET event:<id> 1 NX EX 86400`, and it adds the points only if the key was new. In a cluster, both keys must be in one slot. The TTL must be longer than the longest retry. For a best score, `ZADD GT` needs no event ID."
+        },
+        {
+          "id": "r4.4.q.hot-counter",
+          "q": "One post gets most of the likes of a site. Do you split its counter?",
+          "a": "First find the limit. On one Redis node, a split does not help, because one main thread runs the commands for all the keys. There, let each app server add up its likes and send one `INCRBY` each second.\n\nIn a cluster, N keys such as `likes:7:s0` to `likes:7:s15` spread the writes over nodes. Do not use a hash tag, because it puts all of them in one slot. A read must sum all N keys, so cache the sum. Split only the hot counters."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r4.4.pr.ghost-session",
+          "task": "Run `DEL s`, `HSET s user 42 cart 1` and `EXPIRE s 2`. Wait 3 seconds. Run `HSETEX s FXX KEEPTTL FIELDS 1 cart 2`, then `EXISTS s`. Next, run `HSET s cart 2` and `TTL s`.",
+          "check": "`HSETEX` returns `(integer) 0`, and `EXISTS` returns `(integer) 0`: the late write did nothing. The plain `HSET` returns `(integer) 1`, and `TTL` returns `(integer) -1`. It made a ghost session with no user and no expiry."
+        },
+        {
+          "id": "r4.4.pr.logout-all",
+          "task": "Use Redis 8.12. Run `SET session:a 42 EX 600`, `SET session:b 42 EX 2` and `DEL user:42:sessions`. Run `SADD user:42:sessions a b`, `SEXPIRE user:42:sessions 600 MEMBERS 1 a` and `SEXPIRE user:42:sessions 2 MEMBERS 1 b`. Wait 3 seconds. Run `SMEMBERS user:42:sessions`, `UNLINK session:a user:42:sessions` and `EXISTS session:a`.",
+          "check": "`SMEMBERS` returns only `a`, because the member `b` expired with its session. `UNLINK` returns `(integer) 2`. `EXISTS` returns `(integer) 0`, so the user has no session."
+        },
+        {
+          "id": "r4.4.pr.composite-score",
+          "task": "Ana gets 500 points at second 100, and Ben gets 500 points at second 50. Run `DEL lb`, then `ZADD lb 5009999899 ana 5009999949 ben`. Run `ZRANGE lb 0 -1 REV`. Ana gets 500 points again at second 499: run `ZADD lb GT CH 5009999500 ana`. She gets 510 points at second 599: run `ZADD lb GT CH 5109999400 ana`. Run `ZRANGE lb 0 -1 REV` again.",
+          "check": "The first list is `ben`, `ana`, because Ben was earlier. The first `ZADD` with `GT` returns `(integer) 0`: the same points at a later time change nothing. The second one returns `(integer) 1`, and the list is `ana`, `ben`."
+        },
+        {
+          "id": "r4.4.pr.weekly-board",
+          "task": "Run `DEL {g}:d1 {g}:d2 {g}:week`. Run `ZADD {g}:d1 10 ana 30 ben 5 cy 8 dee` and `ZADD {g}:d2 25 ana 1 ben 9 eve`. Run `ZUNIONSTORE {g}:week 2 {g}:d1 {g}:d2` and `EXPIRE {g}:week 604800`. Read the rank of `eve` with `ZREVRANK {g}:week eve WITHSCORE`. Read her neighbours with `ZRANGE {g}:week 1 3 REV WITHSCORES`. Then run the same `ZUNIONSTORE` and `TTL {g}:week`.",
+          "check": "`ZREVRANK` returns `(integer) 2` and `\"9\"`, so Eve is in place 3. Her neighbours are `ben` with 31 and `dee` with 8. The last `TTL` returns `(integer) -1`, because the second `ZUNIONSTORE` replaced the key and removed its TTL."
+        },
+        {
+          "id": "r4.4.pr.write-behind",
+          "task": "Run `DEL {v}:new {v}:flush`. Run `HINCRBY {v}:new page:1 3` and `RENAMENX {v}:new {v}:flush`. A new view arrives: run `HINCRBY {v}:new page:1 5`. Run `RENAMENX {v}:new {v}:flush` again, then `HGETALL {v}:flush`. Pretend that the database has the batch, and run `DEL {v}:flush`. Run `RENAMENX {v}:new {v}:flush` and `HGETALL {v}:flush`.",
+          "check": "The first `RENAMENX` returns `(integer) 1`. The second one returns `(integer) 0`, so it does not overwrite the batch that is not saved yet, and `HGETALL` shows 3. After `DEL`, `RENAMENX` returns `(integer) 1`, and `HGETALL` shows 5. No view is lost."
+        }
+      ]
+    },
+    {
+      "id": "r4.5",
+      "title": "Queues and job systems",
+      "before": [
+        "r2.3",
+        "r2.6"
+      ],
+      "plain": "A job queue is like the ticket rail in a restaurant kitchen. The waiter clips an order to the rail and goes back to the guests, and a cook takes the next ticket. A job system also has rules for the hard cases: a cook who leaves, an order for later, and a ticket that nobody can cook.",
+      "subtopics": [
+        {
+          "id": "r4.5.sub.job-life",
+          "label": "Life of a job",
+          "details": "A **job** is a small message that says what to do later, for example \"send email 42\". A **producer** adds it, and a **worker** runs it, so the user does not wait. A job moves through these states:\n\n1. **Waiting:** the job is in the queue (**enqueue**).\n2. **Delayed:** the job must not start before a given time.\n3. **Active:** a worker has it (**claim**).\n4. **Completed:** the worker reported success (**acknowledge**), and the queue removes the job.\n5. **Failed:** the job had an error. It goes back to waiting or delayed for a retry.\n6. **Dead:** all retries failed. A person must look at it.\n\nA pop from a list gives you only the first and the third state. A **job system** adds the other states, and it repairs jobs whose worker crashed. Names differ: BullMQ has no dead state, and its failed set holds the jobs that used all attempts."
+        },
+        {
+          "id": "r4.5.sub.structures",
+          "label": "List, sorted set or stream",
+          "details": "Three data types can hold a queue. Topics r2.3, r2.5 and r2.6 have the commands.\n\n- **List:** `LPUSH` adds and `BLMOVE` claims into a second list. It is fast and simple. You must build the delay, the claim time, the retry count and the recovery yourself.\n- **Sorted set:** the score is the time or the priority. It is good for delayed jobs. A Lua script moves due jobs to a list or a stream, or sets a new deadline. `ZMOVE` (Redis 8.12) moves them only to another sorted set, with the same scores.\n- **Stream with a consumer group:** it keeps a list of claimed entries with the owner, the idle time and the number of deliveries. It has no delay and no priority.\n\nRecent versions removed much custom code for streams: `XACKDEL` (8.2), `CLAIM` in `XREADGROUP` (8.4), `IDMP` in `XADD` (8.6) and `XNACK` (8.8). For lists, `BLMOVEM` (8.10) claims several jobs in one call. A common design is a stream for the work plus a sorted set for the delayed jobs."
+        },
+        {
+          "id": "r4.5.sub.delay-priority",
+          "label": "Delayed jobs and priorities",
+          "details": "**Delayed and scheduled jobs** wait in a sorted set. The score is the start time. A small loop, the **scheduler**, moves due jobs to the queue. Do the move in one Lua script. With two separate commands, a crash between them loses the job or adds it twice.\n\n- The start time is a minimum. If the workers are busy, the job starts later.\n- For repeated jobs, only one scheduler may add each run. Use a job ID that contains the planned time, so that a second add has no effect.\n\n**Priorities:** the usual way is one queue for each priority, such as `high` and `low`. `BLPOP high low 0` checks `high` first. With this strict order, a `high` queue that is never empty can stop all `low` jobs (**starvation**). Give some workers only the `low` queue, or use a random order with weights, as Sidekiq offers. Few queues are better than many, because each blocked worker waits on all its keys."
+        },
+        {
+          "id": "r4.5.sub.retries",
+          "label": "Retries and dead jobs",
+          "details": "A **retry** helps against short failures, such as a network timeout. It does not help against a wrong address.\n\n- **Backoff:** wait longer after each failure, for example 1, 2, 4 and 8 seconds, up to a limit.\n- **Jitter:** add a random part. Without it, all jobs that failed together also come back together.\n- **Limit:** stop after a fixed number of attempts. Sidekiq has 25 by default, over about 20 days. BullMQ and RQ do not retry unless you ask for it.\n\nAfter the last attempt, move the job to a **dead-letter queue** with the error text. Set an alert on its length, and give it a maximum size or age.\n\nA **poison job** crashes the worker process, so no error handler runs. Count the deliveries **before** the work starts, not in the error handler. A stream counts them for you: `XPENDING` shows the number. `XNACK ... FATAL` marks a bad entry with the maximum count, but your code must still move it."
+        },
+        {
+          "id": "r4.5.sub.visibility",
+          "label": "Visibility timeout",
+          "details": "The **visibility timeout** is the time that a worker has for a job. After it, the queue gives the job to another worker. The name comes from Amazon SQS, where the message is invisible during this time.\n\n- **Too short:** a slow job runs twice at the same time.\n- **Too long:** after a crash, the job waits a long time.\n\nRedis has no such setting. You build it with one of these:\n\n- a sorted set, with the deadline as the score\n- the idle time of a pending stream entry, with `XAUTOCLAIM` or `CLAIM`\n- a lock with a TTL for each job, which the worker renews. This is a **heartbeat**, and BullMQ uses it.\n\nA heartbeat permits a short timeout for long jobs. A paused worker can still wake up after its deadline. Give each claim a random token, and accept the acknowledgement only with the current token."
+        },
+        {
+          "id": "r4.5.sub.idempotent-jobs",
+          "label": "Idempotent jobs",
+          "details": "A worker can do the work and crash before the acknowledgement. The queue cannot know this, so it runs the job again. This is **at-least-once** delivery. The opposite order, acknowledge first, is **at-most-once**: a crash loses the job. Redis alone cannot give exactly one effect in another system.\n\nThus make each job **idempotent**, which means that a second run changes nothing:\n\n- Set a state and do not add to it: \"status = paid\", not \"balance + 10\".\n- Write the job ID in the same database transaction as the result. A unique index refuses the second run.\n- Send the job ID as an **idempotency key** to an external API, if the API supports it.\n- Put only IDs in the job, and read the current data at the start. The data can change while the job waits.\n\nA `SET done:<id> 1 NX EX 86400` in Redis stops most repeats. It is not in the transaction of the database, so a crash between the two leaves a gap."
+        },
+        {
+          "id": "r4.5.sub.libraries",
+          "label": "Job libraries",
+          "details": "Use a library before you write your own. Their defaults differ:\n\n- **Celery (Python):** a list for each queue, and `BRPOP`. It keeps claimed tasks in a hash plus a sorted set, with a visibility timeout of 1 hour. By default, it acknowledges just before the run, so a crash loses the running task. `acks_late` moves this to the end of the run. If only the child process is killed, Celery still acknowledges the task, unless you set `task_reject_on_worker_lost`. Failed tasks are also acknowledged by default.\n- **RQ (Python):** a list of job IDs, a hash for each job, and sorted sets for started, failed and scheduled jobs. A worker with one queue claims with `BLMOVE` into a second list. A worker with several queues uses `BLPOP`, so a crash just after the pop can lose the job. If a worker dies during a job, RQ retries the job only if you gave it retries. Otherwise it goes to the failed registry.\n- **BullMQ (Node.js and others):** Lua scripts, and a lock of 30 seconds for each active job, which the worker renews. A job without a lock is **stalled** and goes back to waiting. By default, a job that stalls a second time goes to failed. BullMQ states at-least-once delivery. It also has a PostgreSQL backend.\n- **Sidekiq (Ruby):** `BRPOP`. A normal shutdown tries to push unfinished jobs back to Redis, but in the free version a process crash loses them. `super_fetch` in the paid Sidekiq Pro keeps the job in Redis with `LMOVE`. It polls the queues and does not block."
+        },
+        {
+          "id": "r4.5.sub.running-workers",
+          "label": "Running workers",
+          "details": "**Monitoring:** watch the length of each queue, and also the **age of the oldest waiting job**. A length of 1,000 can be normal, but a job that waits for 10 minutes is not. Also watch the failed jobs, the dead jobs and the memory of Redis.\n\n**Graceful shutdown:** a deploy stops workers. At the signal `SIGTERM`, a worker must stop claiming, finish the current job, and then exit. Give it more time than a normal job needs. If the time ends, return the job; for a stream, use `XNACK ... SILENT` (Redis 8.8), which does not count the delivery.\n\n**Back pressure:** if producers are faster than workers, the queue grows until the memory is full. More workers help only if the database behind them has capacity. Otherwise slow the producers down, refuse less important jobs, or set a maximum length. A queue absorbs a peak, but it does not repair a permanent overload."
+        },
+        {
+          "id": "r4.5.sub.persistence",
+          "label": "Persistence and durability",
+          "details": "A queue is not a cache: a lost key is lost work. Two settings of Redis decide most of the risk. `maxmemory-policy` must be `noeviction`, so that Redis never removes a queue to free memory. The append-only file (AOF) must be on, because it is off by default. The concern below explains the terms and the limits."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r4.5.link.queues-visual",
+            "title": "Message Queues: Work That Waits Its Turn",
+            "url": "https://www.guptasachinn.com/writing/system-design-message-queues",
+            "source": "Sachin Gupta",
+            "type": "article",
+            "date": "2026-06-14",
+            "visual": "interactive",
+            "about": "A clear start with a coffee shop as the example. Four small interactive demos show a peak, several workers, the visibility timeout and the dead-letter queue. It explains why a job can run twice. The products are Amazon SQS, RabbitMQ and Google Cloud Tasks, so it has nothing on Redis.",
+            "covers": [
+              "Life of a job",
+              "Visibility timeout",
+              "Retries and dead jobs",
+              "Idempotent jobs"
+            ]
+          },
+          {
+            "id": "r4.5.link.bullmq-architecture",
+            "title": "Architecture",
+            "url": "https://docs.bullmq.io/guide/architecture",
+            "source": "BullMQ docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "The best free diagram of the life of a job: wait, prioritized, delayed, active, completed and failed, with the reason for each arrow. A second diagram shows jobs with children. The names are those of BullMQ, and the diagram has no separate dead state.",
+            "covers": [
+              "Life of a job",
+              "Delayed jobs and priorities",
+              "Job libraries"
+            ]
+          },
+          {
+            "id": "r4.5.link.job-queue-docs",
+            "title": "Redis job queue",
+            "url": "https://redis.io/docs/latest/develop/use-cases/job-queue/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A short overview of the parts of a job queue and the Redis commands for each part. It also lists libraries for six languages. It says that no job is lost after a crash of a worker, but it does not discuss a crash of Redis here.",
+            "covers": [
+              "List, sorted set or stream",
+              "Life of a job"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r4.5.link.job-queue-py",
+            "title": "Redis job queue with redis-py",
+            "url": "https://redis.io/docs/latest/develop/use-cases/job-queue/redis-py/",
+            "source": "Redis docs",
+            "type": "tutorial",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A complete queue in Python with lists, a hash for each job, claim tokens, retries and a reclaim script. Read \"Production usage\" for the visibility timeout. Its retries have no backoff. It has no delayed jobs.",
+            "covers": [
+              "List, sorted set or stream",
+              "Visibility timeout",
+              "Retries and dead jobs"
+            ]
+          },
+          {
+            "id": "r4.5.link.celery-redis",
+            "title": "Using Redis",
+            "url": "https://docs.celeryq.dev/en/stable/getting-started/backends-and-brokers/redis.html",
+            "source": "Celery docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "It explains which Redis keys Celery uses, the visibility timeout, persistence and shutdown. The part on long delays is important: a delay longer than the timeout runs a task again and again. The part on key eviction also permits `allkeys-lru`, but that policy can remove a queue. Use `noeviction`.",
+            "covers": [
+              "Job libraries",
+              "Visibility timeout",
+              "Persistence and durability"
+            ]
+          },
+          {
+            "id": "r4.5.link.rq-workers",
+            "title": "RQ: Workers",
+            "url": "https://python-rq.org/docs/workers/",
+            "source": "RQ docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The life cycle of a worker, the order of queues, and the shutdown signals. It warns that the default format, pickle, can run code from a job, so use a trusted Redis. It does not state a delivery guarantee.",
+            "covers": [
+              "Job libraries",
+              "Running workers"
+            ]
+          },
+          {
+            "id": "r4.5.link.rq-exceptions",
+            "title": "RQ: Exceptions & Retries",
+            "url": "https://python-rq.org/docs/exceptions/",
+            "source": "RQ docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A short page on the failed registry, retries with intervals, and jobs whose worker died. Retries with an interval need a worker with the scheduler. It has no jitter option.",
+            "covers": [
+              "Retries and dead jobs",
+              "Job libraries"
+            ]
+          },
+          {
+            "id": "r4.5.link.sidekiq-errors",
+            "title": "Error Handling",
+            "url": "https://github.com/sidekiq/sidekiq/wiki/Error-Handling",
+            "source": "Sidekiq wiki",
+            "type": "docs",
+            "date": "2026-11-18",
+            "visual": "",
+            "about": "The retry formula with a table of 25 waiting times, the Dead set and its limits. The part \"Process Crashes\" says clearly that the free version loses running jobs in a crash. The code is Ruby.",
+            "covers": [
+              "Retries and dead jobs",
+              "Job libraries"
+            ]
+          },
+          {
+            "id": "r4.5.link.bullmq-production",
+            "title": "Going to production",
+            "url": "https://docs.bullmq.io/guide/going-to-production",
+            "source": "BullMQ docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A checklist for a queue on Redis: AOF, `noeviction`, reconnects, alerts, shutdown and removal of old jobs. Most points are useful for each library. It does not explain what AOF can still lose.",
+            "covers": [
+              "Persistence and durability",
+              "Running workers"
+            ]
+          },
+          {
+            "id": "r4.5.link.xnack-cmd",
+            "title": "XNACK",
+            "url": "https://redis.io/docs/latest/commands/xnack/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The reference for returning a stream entry without an acknowledgement (Redis 8.8). The modes `SILENT`, `FAIL` and `FATAL` fit a shutdown, an error and a poison job. It does not show how to move an entry to a dead-letter stream.",
+            "covers": [
+              "List, sorted set or stream",
+              "Retries and dead jobs",
+              "Running workers"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r4.5.link.sidekiq-reliability",
+            "title": "Reliability",
+            "url": "https://github.com/sidekiq/sidekiq/wiki/Reliability",
+            "source": "Sidekiq wiki",
+            "type": "docs",
+            "date": "2026-02-11",
+            "visual": "",
+            "about": "A precise text on what `BRPOP` can lose and how `LMOVE` corrects it. It covers orphaned jobs, poison jobs, strict and weighted queues, and the cost of many queues. The solutions are parts of the paid Sidekiq Pro.",
+            "covers": [
+              "Job libraries",
+              "Retries and dead jobs",
+              "Delayed jobs and priorities"
+            ]
+          },
+          {
+            "id": "r4.5.link.slack-queue",
+            "title": "Scaling Slack's Job Queue",
+            "url": "https://slack.engineering/scaling-slacks-job-queue/",
+            "source": "Slack Engineering",
+            "type": "article",
+            "date": "2017-12-06",
+            "visual": "",
+            "about": "How a full Redis stopped the job queue of Slack: a claim also needed memory, so the workers could not empty the queue. Slack put Kafka in front of Redis and limited the flow. It reports the load, 1.4 billion jobs on the busiest days, but no measured change of a metric.",
+            "covers": [
+              "Running workers",
+              "Persistence and durability"
+            ]
+          },
+          {
+            "id": "r4.5.link.aws-backoff",
+            "title": "Timeouts, retries, and backoff with jitter",
+            "url": "https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter",
+            "source": "Amazon Builders' Library",
+            "type": "article",
+            "date": "2019-12-05",
+            "visual": "",
+            "about": "Why retries can make an overload worse, and how a limit, backoff and jitter help. It also explains why an operation with side effects must be idempotent before you retry it. It is about service calls, not about job queues.",
+            "covers": [
+              "Retries and dead jobs",
+              "Idempotent jobs"
+            ]
+          },
+          {
+            "id": "r4.5.link.stripe-idempotency",
+            "title": "Designing robust and predictable APIs with idempotency",
+            "url": "https://stripe.com/blog/idempotency",
+            "source": "Stripe blog",
+            "type": "article",
+            "date": "2017-02-22",
+            "visual": "",
+            "about": "The three places where a call can fail, and why the client often cannot know which one it was. It shows the idempotency key that a job can send to an API. It does not cover the storage of the keys in detail.",
+            "covers": [
+              "Idempotent jobs"
+            ]
+          }
+        ],
+        "more": [
+          {
+            "id": "r4.5.link.rabbitmq-quorum",
+            "title": "Quorum Queues",
+            "url": "https://www.rabbitmq.com/docs/quorum-queues",
+            "source": "RabbitMQ docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The replicated queue type of RabbitMQ. Read the feature table and \"Poison Message Handling\": the broker counts deliveries, with a default limit of 20. This shows what a real broker does for you. It is long, and it does not compare RabbitMQ with Redis.",
+            "covers": [
+              "Retries and dead jobs"
+            ]
+          }
+        ],
+        "notRecommended": []
+      },
+      "blogs": [
+        {
+          "id": "r4.5.blog.gitlab-sidekiq-fleet",
+          "title": "How we scaled async workload processing at GitLab.com using Sidekiq",
+          "url": "https://about.gitlab.com/blog/scaling-our-use-of-sidekiq/",
+          "company": "GitLab",
+          "source": "GitLab blog",
+          "date": "2020-06-24",
+          "problem": "GitLab.com reserved worker threads for single queues, and fast and slow jobs shared a queue. If one job type had a peak, most of the workers were idle while its few threads were full. In mid-2019, GitLab.com also had several major incidents related to its background queues, with different causes.",
+          "change": "Each job type now runs on exactly one group of workers, and all threads of a group run all its jobs. Developers mark each job type with its urgency, its external dependencies, and its need for CPU or memory. These marks select the group.",
+          "result": "The Sidekiq fleet went from 49 nodes with 314 CPUs to 26 nodes with 158 CPUs by June 2020. This is the result of the full redesign, not of one step. The post also says that `BRPOP` on about 200 queues was expensive in Redis. A patch for many clients on the same key came in Redis 6, and also in Redis 5. It gives no numbers for the waiting time of jobs.",
+          "covers": [
+            "Running workers",
+            "Delayed jobs and priorities"
+          ]
+        }
+      ],
+      "choose": {
+        "when": [
+          {
+            "text": "You already run Redis, and the jobs are short background work of one application.",
+            "why": "You add no new system, and mature libraries exist for most languages."
+          },
+          {
+            "text": "Users wait for the result, so a job must start in milliseconds.",
+            "why": "A worker that blocks, for example with `BLMOVE`, gets a new job at once. Some library modes poll, such as `super_fetch`."
+          },
+          {
+            "text": "You need delays, priorities and unique jobs more than long storage.",
+            "why": "Sorted sets, Lua scripts and libraries give these features."
+          },
+          {
+            "text": "You can create a lost job again, for example from a row in the database.",
+            "why": "A failover or a crash of Redis can lose the most recent jobs."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "A lost job costs money, and no other record of it exists.",
+            "why": "Replication is asynchronous, and AOF with `everysec` can lose about one second, or more if the disk is slow."
+          },
+          {
+            "text": "The backlog can grow larger than the memory.",
+            "why": "Redis then refuses new jobs. A broker on disk can hold a much larger backlog."
+          },
+          {
+            "text": "Many teams read the same events, or must read old events again.",
+            "why": "This is a log, not a job queue. Kafka keeps events for a set time, 7 days by default, and has separate positions for each group."
+          },
+          {
+            "text": "Your load is small, and all your data is in one relational database.",
+            "why": "A job table can use the same transaction as your data. Then a job exists only if the data exists."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "Redis with a library",
+            "chooseWhen": "Fast background jobs of one application, with delays and retries.",
+            "avoidWhen": "The backlog is larger than the memory, or a loss is not acceptable."
+          },
+          {
+            "option": "Redis Streams without a library",
+            "chooseWhen": "You need acknowledgements and several groups, and you can write the retry and delay code.",
+            "avoidWhen": "A library for your language already does the work."
+          },
+          {
+            "option": "RabbitMQ",
+            "chooseWhen": "You need routing rules, acknowledgements and replicated queues on disk.",
+            "avoidWhen": "Nobody can operate a broker, or you must read old messages again from its queues. For that, RabbitMQ has a separate type, Streams."
+          },
+          {
+            "option": "Amazon SQS",
+            "chooseWhen": "You run on AWS and want a managed queue with a dead-letter queue.",
+            "avoidWhen": "You need a delay of more than 15 minutes, which is the limit of SQS, or you must not depend on one cloud."
+          },
+          {
+            "option": "Kafka",
+            "chooseWhen": "Many consumers read a large stream of events, in order for each partition, and again later.",
+            "avoidWhen": "Each job needs its own delay or priority."
+          },
+          {
+            "option": "Job table in the database",
+            "chooseWhen": "The job and the data must be in one transaction, and the load is moderate.",
+            "avoidWhen": "Workers poll so often that they disturb the normal queries."
+          }
+        ]
+      },
+      "concerns": [
+        {
+          "id": "r4.5.con.persistence",
+          "label": "Persistence and durability",
+          "terms": [
+            {
+              "term": "noeviction",
+              "text": "The default eviction policy. When memory is full, Redis returns an error for writes that need memory, and it deletes nothing."
+            },
+            {
+              "term": "AOF",
+              "text": "The append-only file. Redis writes each change to a log on disk and replays it after a restart."
+            },
+            {
+              "term": "appendfsync everysec",
+              "text": "The default for AOF: Redis forces the log to disk once per second, so a crash can lose about one second. If the disk is slow, it can lose more."
+            },
+            {
+              "term": "RDB snapshot",
+              "text": "A copy of all data at one time. Jobs since the last snapshot are not in it."
+            },
+            {
+              "term": "transactional outbox",
+              "text": "A table in your database that holds new jobs. A process copies them to the queue after the commit."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r4.5.bp.noeviction",
+              "text": "Run the queue on its own Redis instance with `maxmemory-policy noeviction`.",
+              "why": "A cache policy such as `allkeys-lru` can remove a whole queue, and the workers see only an empty queue.",
+              "whyNot": "A test system can share one instance. `BLESS SET <key> NO-EVICT` (8.12) protects a key that exists, but a queue key disappears when it is empty."
+            },
+            {
+              "id": "r4.5.bp.aof",
+              "text": "Turn on AOF with `appendonly yes` and `appendfsync everysec`.",
+              "why": "The default configuration has only snapshots, so a crash can lose the jobs of many minutes.",
+              "whyNot": "If you can create all jobs again from the database, snapshots can be enough. `always` loses less, but each write waits for the disk."
+            },
+            {
+              "id": "r4.5.bp.memory-reserve",
+              "text": "Set an alert long before the memory is full, and limit the size of the queue.",
+              "why": "At the limit, `LMOVE`, `BLMOVE` and `ZMOVE` fail too, so workers with this pattern cannot claim jobs to make space.",
+              "whyNot": "A stream has less of this problem: at the limit, `XADD` fails, but Redis still accepts `XREADGROUP`, `XACK` and `XACKDEL`. `XACK` keeps the entry in the stream, so use `XACKDEL` to remove it. You still need the alert."
+            },
+            {
+              "id": "r4.5.bp.outbox",
+              "text": "For important jobs, write the job to a database table in the same transaction as the data.",
+              "why": "The process can crash between the commit and the enqueue. Then the order exists, but its job does not.",
+              "whyNot": "For a hint such as \"refresh this cache\", the extra table is not worth the work."
+            },
+            {
+              "id": "r4.5.bp.small-payload",
+              "text": "Store the ID of the data in the job, not the data itself.",
+              "why": "Small jobs save memory, and the worker reads the current state. Secrets also stay out of Redis.",
+              "whyNot": "Include a value that must not change later, such as the price at the time of the order."
+            }
+          ],
+          "links": [
+            {
+              "id": "r4.5.link.sidekiq-redis",
+              "title": "Using Redis",
+              "url": "https://github.com/sidekiq/sidekiq/wiki/Using-Redis",
+              "source": "Sidekiq wiki",
+              "type": "docs",
+              "date": "2026-02-11",
+              "visual": "",
+              "about": "Practical advice from the author of Sidekiq: `noeviction`, separate instances for the cache and the jobs, Sentinel, and why Redis Cluster does not fit. It also shows how to test the latency. It says little about AOF and what a crash can lose.",
+              "covers": [
+                "Persistence and durability",
+                "Running workers"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r4.5.q.list-enough",
+          "q": "A team uses `LPUSH` and `BRPOP` as a job queue. What is missing?",
+          "a": "The pop deletes the job, so a crash of the worker loses it. The list also has no retry count, no delay, no dead-letter queue and no claim time. For work that you can lose, this is acceptable.\n\nFor other work, use a library or a stream with a consumer group. Both keep the job in Redis until the worker reports success, if you select the correct options. Check the default of the library: some of them also use `BRPOP`."
+        },
+        {
+          "id": "r4.5.q.at-least-once",
+          "q": "A user got the same email twice. How is this possible, and what do you change?",
+          "a": "The worker sent the email and then crashed, or its visibility timeout ended before it finished. The queue gave the job to a second worker. This is normal for at-least-once delivery.\n\n- Make the timeout longer than the job, or renew it with a heartbeat.\n- Store the job ID with the result, and check it before the work.\n- Send an idempotency key to the email service, if it supports one.\n\nYou can make repeats rare, but you cannot remove all of them if the email service does not help."
+        },
+        {
+          "id": "r4.5.q.delayed-jobs",
+          "q": "How do you run a job in 10 minutes with Redis?",
+          "a": "Add the job to a sorted set with the start time as the score. A scheduler reads the members with a score up to the current time and moves them to the queue. The read and the move must be one atomic step, so use a Lua script. `ZMOVE` (Redis 8.12) works only if the ready queue is also a sorted set.\n\nDo not use a key with a TTL and wait for its expiry event. Redis sends the event when it deletes the key, which can be later, and a disconnected client misses the event."
+        },
+        {
+          "id": "r4.5.q.poison-job",
+          "q": "What goes wrong if one job always crashes its worker?",
+          "a": "The error handler never runs, because the process is dead. The queue sees no acknowledgement and gives the job to the next worker, which also crashes. One bad job can stop the whole worker group.\n\nCount each claim before the work starts. If the count is above a limit, move the job to the dead-letter queue and do not run it. In a stream, `XPENDING` shows the number of deliveries. Sidekiq Pro kills a job after three recoveries in 72 hours."
+        },
+        {
+          "id": "r4.5.q.memory-full",
+          "q": "The queue grows until Redis is full. What happens with `noeviction`, and what happens with `allkeys-lru`?",
+          "a": "With `noeviction`, Redis refuses new jobs with an `OOM` error, but it keeps the old jobs. A worker that claims with `LMOVE` gets the same error, because Redis refuses this command too. You then need more memory, or you must remove something.\n\nWith `allkeys-lru`, Redis can delete the whole queue. No worker reports an error, and the jobs are lost. Thus use `noeviction`, an alert on memory, and a limit for the producers."
+        },
+        {
+          "id": "r4.5.q.celery-visibility",
+          "q": "A Celery task with a delay of 3 hours runs several times. Why?",
+          "a": "With Redis, Celery gives the task to a worker early, and the worker holds it until the start time. The visibility timeout is 1 hour by default. After it, Celery sees no acknowledgement and gives the task to another worker, again and again.\n\nMake the timeout longer than the longest delay, but then a task of a dead worker also waits longer. For a long delay, store the time in the database and let a periodic task start the work."
+        },
+        {
+          "id": "r4.5.q.which-metrics",
+          "q": "Which numbers tell you that a job system has a problem?",
+          "a": "- **Age of the oldest waiting job:** the best single number, because users feel the waiting time.\n- **Queue length and its trend:** a length that only grows means too little capacity.\n- **Failed and dead jobs:** a jump often follows a deploy or a failure of another service.\n- **Active jobs compared with workers:** all workers busy for a long time means no reserve.\n- **Redis memory and `evicted_keys`:** the second number must stay 0.\n\nFor a stream, `XINFO GROUPS` shows the lag and the pending entries."
+        },
+        {
+          "id": "r4.5.q.redis-or-broker",
+          "q": "When do you replace a Redis queue with Kafka, RabbitMQ or SQS?",
+          "a": "Change if a requirement does not fit Redis, not only because the load grows. Examples are a backlog larger than memory, jobs that you must never lose, or many teams that read the same events.\n\nRabbitMQ and SQS are job queues with acknowledgements and dead-letter queues. Kafka is a log, which is good for events and replay but not for a delay on each job. Its share groups do count deliveries, and they lock each record for a limited time. You can also combine them: Slack put Kafka in front of Redis, so that a peak waits on disk."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r4.5.pr.visibility-zset",
+          "task": "Build a queue in one sorted set. The score is the time when a job is free. Run `DEL q`, then `ZADD q 100 j1 200 j2 900 j3`. The time is 500, and the visibility timeout is 30. Run this claim script three times: `EVAL \"local j=redis.call('ZRANGE',KEYS[1],'-inf',ARGV[1],'BYSCORE','LIMIT',0,1)[1] if j then redis.call('ZADD',KEYS[1],'XX',ARGV[1]+ARGV[2],j) end return j\" 1 q 500 30`.\n\nAcknowledge the first job with `ZREM q j1`. Run `ZRANGE q 0 -1 WITHSCORES`. Then run the claim with the time 531: replace `500 30` with `531 30`.",
+          "check": "The three claims return `\"j1\"`, `\"j2\"` and `(nil)`, because `j3` is not due. The range shows `j2` with 530 and `j3` with 900. The claim at 531 returns `\"j2\"` again: its worker did not acknowledge it within 30 units, so another worker gets it."
+        },
+        {
+          "id": "r4.5.pr.dead-letter",
+          "task": "Use Redis 8.8 or later. Run `DEL jobs dead`, `XGROUP CREATE jobs w 0 MKSTREAM` and `XADD jobs 1-0 task bad`. Run `XREADGROUP GROUP w a STREAMS jobs >`.\n\nThe job fails: run `XNACK jobs w FAIL IDS 1 1-0`. Run `XREADGROUP GROUP w b CLAIM 60000 STREAMS jobs >`, and then `XPENDING jobs w - + 10`. Move the job: run `MULTI`, `XADD dead * id 1-0 error timeout`, `XACKDEL jobs w IDS 1 1-0` and `EXEC`. Run `XLEN jobs` and `XLEN dead`.",
+          "check": "Worker `b` gets the entry at once, although `CLAIM` asks for 60 seconds of idle time, because `XNACK` released it. `XPENDING` shows the owner `b` and 2 deliveries. `EXEC` returns a new ID and an array with `(integer) 1`. `XLEN` returns 0 for `jobs` and 1 for `dead`."
+        },
+        {
+          "id": "r4.5.pr.eviction-queue",
+          "task": "Use an empty test server with Redis 8.12. Run `CONFIG SET maxmemory-policy allkeys-lru`, `RPUSH jobs a b c`, `RPUSH safe a b c` and `BLESS SET safe NO-EVICT`. Run `CONFIG SET maxmemory 1`, `EXISTS jobs` and `LLEN safe`. Next, run `CONFIG SET maxmemory 0 maxmemory-policy noeviction` and `RPUSH jobs a b c`. Run `CONFIG SET maxmemory 1`, `RPUSH jobs d`, `LMOVE jobs doing RIGHT LEFT` and `LPOP jobs`. At the end, run `CONFIG SET maxmemory 0`.",
+          "check": "With `allkeys-lru`, `EXISTS jobs` returns `(integer) 0`: the queue is gone without an error. `LLEN safe` returns `(integer) 3`. With `noeviction`, `RPUSH` and `LMOVE` return an error that starts with `OOM command not allowed`. `LPOP` returns `\"a\"`, so the jobs are still there."
+        },
+        {
+          "id": "r4.5.pr.queue-age",
+          "task": "Run `DEL jobs`. Add three jobs with fixed times: `XADD jobs 1000-0 n 1`, `XADD jobs 2000-0 n 2` and `XADD jobs 3000-0 n 3`. Run `XGROUP CREATE jobs w 0` and `XREADGROUP GROUP w a COUNT 1 STREAMS jobs >`. Run `XINFO GROUPS jobs`. Find the oldest waiting job with `XRANGE jobs (1000-0 + COUNT 1`.",
+          "check": "`XINFO` shows `pending` 1, `lag` 2 and `last-delivered-id` 1000-0. `XRANGE` returns the entry `2000-0`. The first part of its ID is the time in milliseconds when a producer added it. The current time minus 2000 is thus the age of the oldest waiting job."
+        },
+        {
+          "id": "r4.5.pr.rq-keys",
+          "task": "Look at the keys of a real library. Run `docker network create rq-net` and `docker run -d --rm --name rq-redis --network rq-net redis:8.12.2`. Add a good and a bad job: `docker run --rm --network rq-net python:3.13-slim sh -c \"pip install -q rq && rq enqueue -q mail -u redis://rq-redis:6379 time.sleep :1 && rq enqueue -q mail -u redis://rq-redis:6379 time.sleep abc\"`. Run `docker exec rq-redis redis-cli LLEN rq:queue:mail`.\n\nStart a worker: `docker run --rm --network rq-net python:3.13-slim sh -c \"pip install -q rq && rq worker mail --burst -u redis://rq-redis:6379\"`. Run `docker exec rq-redis redis-cli ZCARD rq:failed:mail`, then the same for `rq:finished:mail` and `LLEN rq:queue:mail`. Clean up with `docker stop rq-redis` and `docker network rm rq-net`.",
+          "check": "Before the worker starts, the list has 2 job IDs. The worker log shows one successful job and a `TypeError` for the text `abc`. After it, both sorted sets have 1 member, and the list has the length 0. RQ did not retry the bad job, because you did not ask for retries."
+        }
+      ]
+    }
+  ]
+}
