@@ -279,7 +279,7 @@ class Checker:
             for ident in sorted(locked - self.ids):
                 self.report(ident, "id", "missing locked ID")
         if args.links:
-            with ThreadPoolExecutor(max_workers=6) as pool:
+            with ThreadPoolExecutor(max_workers=12) as pool:
                 for url, (ok, result) in zip(self.urls, pool.map(probe, self.urls)):
                     for ident, field in self.urls[url]:
                         if ok:
