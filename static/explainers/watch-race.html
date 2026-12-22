@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Two clients and one WATCH</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23dc3726' d='M0 9 16 1 32 9 16 17ZM0 16 5 13 16 19 27 13 32 16 16 24ZM0 23 5 20 16 26 27 20 32 23 16 31Z'/%3E%3C/svg%3E">
+<script>
+  // Follow the theme that the reader chose on the course site, if any.
+  try { var t = localStorage.getItem("theme"); if (t === "dark" || t === "light") document.documentElement.setAttribute("data-theme", t); } catch (e) {}
+</script>
+<style>
+  :root { --bg:#ffffff; --fg:#1c1e21; --muted:#525860; --card:#f5f6f7; --border:#dadde1; --accent:#bb3026; --accent-fg:#ffffff; --link:#bb3026; --focus:#bb3026; --btn2:#ebedf0; --btn2fg:#1c1e21; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg:#1b1b1d; --fg:#e3e3e3; --muted:#b4b8be; --card:#242526; --border:#444950; --accent:#ff897f; --accent-fg:#1b1b1d; --link:#ff897f; --focus:#ff897f; --btn2:#303846; --btn2fg:#e3e3e3; }
+  }
+  :root[data-theme="dark"] { --bg:#1b1b1d; --fg:#e3e3e3; --muted:#b4b8be; --card:#242526; --border:#444950; --accent:#ff897f; --accent-fg:#1b1b1d; --link:#ff897f; --focus:#ff897f; --btn2:#303846; --btn2fg:#e3e3e3; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width:960px; margin:0 auto; padding:16px; }
+  .back-link { display:inline-block; font-size:0.875rem; margin:4px 0 8px; }
+  h1 { font-size:1.5rem; margin:0.2em 0 0.4em; }
+  h2 { font-size:1.15rem; margin:1.4em 0 0.4em; }
+  p, li { max-width:72ch; }
+  .muted { color:var(--muted); font-size:0.9rem; }
+  svg { box-sizing:border-box; width:100%; height:auto; display:block; border:1px solid var(--border); border-radius:8px; }
+  /* On a phone, the diagram keeps a readable size and scrolls inside its own box. */
+  .figure { overflow-x:auto; }
+  @media (max-width: 640px) { .figure svg { min-width:680px; } }
+  .controls { display:flex; gap:8px; align-items:center; margin:12px 0 4px; flex-wrap:wrap; }
+  button { border:0; border-radius:6px; padding:8px 18px; font:600 1rem system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; cursor:pointer; }
+  #next { background:var(--accent); color:var(--accent-fg); }
+  #back { background:var(--btn2); color:var(--btn2fg); }
+  button:disabled { opacity:0.45; cursor:default; }
+  .keys { margin-left:auto; }
+  :focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+  #caption { background:var(--card); border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:6px; padding:12px 14px; min-height:5.5em; }
+  #caption b { color:var(--fg); }
+  table { border-collapse:collapse; margin:8px 0; font-size:0.95rem; display:block; overflow-x:auto; max-width:100%; }
+  th, td { border:1px solid var(--border); padding:4px 10px; text-align:right; }
+  th { background:var(--card); }
+  th:first-child, td:first-child { text-align:left; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size:0.92em; }
+  a { color:var(--link); }
+  /* SVG states: the SVG keeps its white background in both themes. */
+  .box rect, .box polygon { fill:#f2f3f5; stroke:#7a7f87; stroke-width:1.5; }
+  .box text { fill:#1c1e21; font:14px system-ui, sans-serif; }
+  .box text.small { font-size:12px; fill:#4a4f57; }
+  .box.on rect, .box.on polygon { fill:#fbe4e2; stroke:#bb3026; stroke-width:3; }
+  .arrow { stroke:#7a7f87; stroke-width:1.8; fill:none; marker-end:url(#ah); }
+  .arrow.on { stroke:#bb3026; stroke-width:3; marker-end:url(#ahOn); }
+  .lbl { font:12px system-ui, sans-serif; fill:#4a4f57; }
+  .lane { font:bold 16px system-ui, sans-serif; fill:#1c1e21; }
+  .mono { font:14px ui-monospace, Consolas, monospace; fill:#1c1e21; }
+  .state { font:14px system-ui, sans-serif; fill:#1c1e21; }
+</style>
+</head>
+<body>
+<main>
+  <a class="back-link" href="../r3-3">Back to the course</a>
+  <h1>Two clients and one WATCH</h1>
+  <p class="muted">Source: the <a href="https://redis.io/docs/latest/develop/using-commands/transactions/">Transactions</a> page, and the Redis 8.12.2 source: <a href="https://github.com/redis/redis/blob/8.12.2/src/multi.c"><code>multi.c</code></a> (<code>touchWatchedKey</code> and <code>execCommand</code>). Checked on 2026-12-22.</p>
+
+  <p>The key <code>stock</code> holds 5 items. Client A wants to take 2 items: it reads the value, calculates in its own code, and writes the result. Client B takes 1 item at the same time. Use <b>Next</b> to see how <code>WATCH</code> stops a wrong write.</p>
+
+  <div class="figure" tabindex="0" role="group" aria-label="Diagram">
+  <svg viewBox="0 0 900 440" role="img" aria-labelledby="svgTitle">
+    <title id="svgTitle">Client A watches a key in Redis. Client B changes the key. Redis marks client A, and the transaction of client A does not run until client A tries again</title>
+    <defs>
+      <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7a7f87"/></marker>
+      <marker id="ahOn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#bb3026"/></marker>
+    </defs>
+    <rect x="0" y="0" width="900" height="440" fill="#ffffff"/>
+
+    <g class="box" id="b-a"><rect x="20" y="20" width="210" height="290" rx="6"/>
+      <text x="36" y="46">Client A</text>
+      <text class="small" x="36" y="84">value that it read</text><text x="36" y="106" id="t-read"></text>
+      <text class="small" x="36" y="146">value that it wants to write</text><text x="36" y="168" id="t-want"></text>
+      <text class="small" x="36" y="208">state</text><text x="36" y="230" id="t-a"></text></g>
+
+    <path class="arrow" id="a-a" d="M232,165 L308,165"/>
+
+    <g class="box" id="b-redis"><rect x="312" y="20" width="300" height="290" rx="6"/>
+      <text x="328" y="46">Redis</text></g>
+    <g class="box" id="b-key"><rect x="328" y="60" width="268" height="44" rx="4"/>
+      <text x="342" y="87" id="t-key"></text></g>
+    <g class="box" id="b-watch"><rect x="328" y="114" width="268" height="44" rx="4"/>
+      <text x="342" y="141" id="t-watch"></text></g>
+    <g class="box" id="b-dirty"><rect x="328" y="168" width="268" height="44" rx="4"/>
+      <text x="342" y="195" id="t-dirty"></text></g>
+    <g class="box" id="b-queue"><rect x="328" y="222" width="268" height="72" rx="4"/>
+      <text x="342" y="246">queue of client A</text><text class="mono" x="342" y="274" id="t-queue"></text></g>
+
+    <path class="arrow" id="a-b" d="M692,82 L600,82"/>
+    <g class="box" id="b-b"><rect x="696" y="20" width="184" height="290" rx="6"/>
+      <text x="712" y="46">Client B</text>
+      <text class="small" x="712" y="84">state</text><text x="712" y="106" id="t-b"></text></g>
+
+    <rect x="20" y="332" width="860" height="90" rx="6" fill="#ffffff" stroke="#7a7f87"/>
+    <text class="lbl" x="36" y="354">Command and reply</text>
+    <text class="mono" x="36" y="379" id="t-cmd"></text>
+    <text class="mono" x="36" y="405" id="t-reply"></text>
+  </svg>
+  </div>
+
+  <div class="controls">
+    <button id="back" type="button">Back</button>
+    <button id="next" type="button">Next</button>
+    <span class="muted" id="count"></span>
+    <span class="muted keys">You can also use the left and right arrow keys.</span>
+  </div>
+  <div id="caption" aria-live="polite"></div>
+
+  <h2>The same race without WATCH</h2>
+  <table>
+    <tr><th>Step</th><th style="text-align:left">Client A</th><th style="text-align:left">Client B</th><th>stock</th></tr>
+    <tr><td>1</td><td style="text-align:left"><code>GET stock</code> returns 5</td><td></td><td>5</td></tr>
+    <tr><td>2</td><td></td><td style="text-align:left"><code>DECRBY stock 1</code> returns 4</td><td>4</td></tr>
+    <tr><td>3</td><td style="text-align:left"><code>SET stock 3</code> returns OK</td><td></td><td>3</td></tr>
+  </table>
+  <p>The two clients took 3 items, so the correct value is 2. The write of client B is lost, and nobody sees an error. <code>MULTI</code> and <code>EXEC</code> without <code>WATCH</code> give the same wrong result, because client A read the value before the transaction.</p>
+
+  <h2>What this means for you</h2>
+  <ul>
+    <li><b>WATCH is not a lock.</b> Client B never waits. Redis only tells client A that its value is old.</li>
+    <li><b>The retry is your work.</b> Start again from <code>WATCH</code> and read the value again. Do not send only <code>EXEC</code> again.</li>
+    <li><b>Read between WATCH and MULTI.</b> If you read before <code>WATCH</code>, Redis does not see a change between the two commands.</li>
+    <li><b>Each write to the key counts.</b> A <code>SET</code> with the same value, or a write from client A itself before <code>MULTI</code>, also stops the transaction.</li>
+    <li><b>Many conflicts mean many retries.</b> For a key that many clients change, use a Lua script or one atomic command. Here, <code>DECRBY stock 2</code> is sufficient if you do not need a check.</li>
+  </ul>
+  <p class="muted">In redis-py, a nil reply from <code>EXEC</code> becomes a <code>WatchError</code>. Not shown: several watched keys, <code>UNWATCH</code>, and expired or evicted keys.</p>
+</main>
+
+<script>
+(function () {
+  var steps = [
+    { on: ["b-key"], read: "-", want: "-", a: "ready", b: "ready", key: "5", watch: "nobody", dirty: "no", queue: "(empty)", cmd: "SET stock 5", reply: "OK",
+      text: "<b>Start.</b> The key <code>stock</code> holds 5. No client watches it." },
+    { on: ["b-a", "a-a", "b-watch"], read: "-", want: "-", a: "watches stock", b: "ready", key: "5", watch: "client A", dirty: "no", queue: "(empty)", cmd: "A: WATCH stock", reply: "OK",
+      text: "<b>Watch.</b> Client A sends <code>WATCH</code>. Redis writes in a table that client A watches this key. The watch belongs to the connection of client A." },
+    { on: ["b-a", "a-a", "b-key"], read: "5", want: "5 - 2 = 3", a: "calculates", b: "ready", key: "5", watch: "client A", dirty: "no", queue: "(empty)", cmd: "A: GET stock", reply: "\"5\"",
+      text: "<b>Read.</b> Client A reads 5 and calculates 3 in its own code. Redis does not know about this calculation." },
+    { on: ["b-b", "a-b", "b-key", "b-dirty"], read: "5 (old)", want: "3 (wrong)", a: "calculates", b: "took 1 item", key: "4", watch: "nobody", dirty: "YES", queue: "(empty)", cmd: "B: DECRBY stock 1", reply: "(integer) 4",
+      text: "<b>The race.</b> Client B changes the key. Redis runs this command immediately, because a watch does not block anybody. It marks client A as <b>dirty</b> and removes its watch. Client A gets no message." },
+    { on: ["b-a", "a-a", "b-queue"], read: "5 (old)", want: "3 (wrong)", a: "in a transaction", b: "ready", key: "4", watch: "nobody", dirty: "YES", queue: "(empty)", cmd: "A: MULTI, then SET stock 3", reply: "OK, then QUEUED",
+      text: "<b>Queue.</b> Client A opens the transaction and sends its write. Redis replies <code>QUEUED</code>, but it does not store the command, because client A is already dirty. The reply does not tell client A about the change." },
+    { on: ["b-a", "a-a", "b-dirty"], read: "5 (old)", want: "-", a: "must try again", b: "ready", key: "4", watch: "nobody", dirty: "no (reset)", queue: "(empty)", cmd: "A: EXEC", reply: "(nil)",
+      text: "<b>Stop.</b> <code>EXEC</code> sees the mark. It closes the transaction, resets the mark and returns nil. No command of the transaction ran, so <code>stock</code> is still 4." },
+    { on: ["b-a", "a-a", "b-watch", "b-key"], read: "4", want: "4 - 2 = 2", a: "second attempt", b: "ready", key: "4", watch: "client A", dirty: "no", queue: "(empty)", cmd: "A: WATCH stock, then GET stock", reply: "OK, then \"4\"",
+      text: "<b>Try again.</b> Client A starts from <code>WATCH</code>, because the old watch is gone. It reads the new value and calculates again." },
+    { on: ["b-a", "a-a", "b-queue"], read: "4", want: "2", a: "in a transaction", b: "ready", key: "4", watch: "client A", dirty: "no", queue: "SET stock 2", cmd: "A: MULTI, then SET stock 2", reply: "OK, then QUEUED",
+      text: "<b>Queue again.</b> This time, no other client changes the key. Client A is not dirty, so Redis stores the command in the queue and does not run it yet." },
+    { on: ["b-a", "a-a", "b-key"], read: "4", want: "-", a: "took 2 items", b: "ready", key: "2", watch: "nobody", dirty: "no", queue: "(empty)", cmd: "A: EXEC", reply: "1) OK",
+      text: "<b>Success.</b> The mark is not set, so <code>EXEC</code> runs the queue and returns one reply for each command. <code>stock</code> is 2, which is correct for both clients. <code>EXEC</code> also removes the watch." }
+  ];
+  var i = 0;
+  function el(id) { return document.getElementById(id); }
+  var back = el("back"), next = el("next"), cap = el("caption"), count = el("count");
+  var all = document.querySelectorAll("svg .box, svg .arrow");
+  function show() {
+    var s = steps[i];
+    for (var n = 0; n < all.length; n++) all[n].classList.remove("on");
+    s.on.forEach(function (id) { el(id).classList.add("on"); });
+    el("t-read").textContent = s.read; el("t-want").textContent = s.want;
+    el("t-a").textContent = s.a; el("t-b").textContent = s.b;
+    el("t-key").textContent = "stock = " + s.key;
+    el("t-watch").textContent = "stock is watched by: " + s.watch;
+    el("t-dirty").textContent = "client A is dirty: " + s.dirty;
+    el("t-queue").textContent = s.queue;
+    el("t-cmd").textContent = s.cmd; el("t-reply").textContent = s.reply ? "-> " + s.reply : "";
+    cap.innerHTML = s.text;
+    count.textContent = "Step " + (i + 1) + " of " + steps.length;
+    back.disabled = i === 0;
+    next.disabled = i === steps.length - 1;
+  }
+  back.addEventListener("click", function () { if (i > 0) { i--; show(); } });
+  next.addEventListener("click", function () { if (i < steps.length - 1) { i++; show(); } });
+  document.addEventListener("keydown", function (e) {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.target.closest && e.target.closest("input, textarea, select, [contenteditable]")) return;
+    if (e.key === "ArrowRight") { e.preventDefault(); next.click(); }
+    if (e.key === "ArrowLeft") { e.preventDefault(); back.click(); }
+  });
+  show();
+})();
+</script>
+</body>
+</html>

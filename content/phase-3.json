@@ -1,0 +1,2570 @@
+{
+  "id": "r3",
+  "title": "Phase 3: Programming with Redis",
+  "topics": [
+    {
+      "id": "r3.1",
+      "title": "Clients and connection pools",
+      "before": [
+        "r1.2"
+      ],
+      "plain": "A connection pool is like a rack of shared bicycles: you take one, ride, and put it back for the next person. A Redis client library keeps connections to the server open and lends them to your code, because a new connection for each command is slow.",
+      "subtopics": [
+        {
+          "id": "r3.1.sub.client-role",
+          "label": "What a client library does",
+          "details": "A **client library** changes a method call such as `r.get(\"k\")` into bytes, sends them over TCP, and changes the reply into a value of your language. The bytes follow **RESP**, the Redis serialization protocol.\n\n- **RESP2** is the default for a new connection on the server.\n- **RESP3** (Redis 6.0) adds types such as maps, sets, doubles and booleans. It also adds **push messages**, which the server sends without a request.\n\n`HELLO 3` changes a connection to RESP3. `HELLO` can also log in and set the connection name in the same step. Many libraries send it for you when they connect."
+        },
+        {
+          "id": "r3.1.sub.official-clients",
+          "label": "Official clients",
+          "details": "Redis documents clients for nine languages. These are the clients for five of them:\n\n- **Python:** redis-py, with a synchronous and an asyncio API.\n- **JavaScript:** node-redis. ioredis is older, and it still has support.\n- **Java:** Jedis has a simple synchronous API. Lettuce also has asynchronous and reactive APIs.\n- **Go:** go-redis. **C#:** StackExchange.Redis and NRedisStack.\n\nThe defaults are different in each library. For example, the read timeout is 5 seconds in redis-py 8 and in go-redis 9.22 or later. It is 2 seconds in Jedis, and the command timeout of Lettuce is 60 seconds. Read the \"Production usage\" page of your client.\n\nMost clients also have a class for Redis Cluster and a class for Sentinel, such as `RedisCluster` and `Sentinel` in redis-py. Phase 5 explains both systems."
+        },
+        {
+          "id": "r3.1.sub.redis-py-basics",
+          "label": "redis-py basics",
+          "details": "`redis.Redis(host=..., port=...)` makes a client with its own connection pool. It opens the first connection at the first command, not in the constructor. Threads can share one client, but not one `Pipeline` or `PubSub` object.\n\n- **`decode_responses=True`** returns `str`. The default is `False`, and replies are `bytes`.\n- **`redis.Redis.from_url(\"redis://user:pass@host:6379/0\")`** reads all settings from one URL. `rediss://` means TLS.\n- **`redis.asyncio`** has the same commands with `await`. Close the client with `await r.aclose()`.\n\nredis-py 8.0 changed many defaults. It uses RESP3 on the wire, but it keeps the old Python reply shapes unless you ask for other ones."
+        },
+        {
+          "id": "r3.1.sub.pools",
+          "label": "Connection pools",
+          "details": "A **connection pool** is a set of open connections that the client uses again. A command takes a free connection, sends, reads the reply and puts the connection back. This saves the TCP, TLS and login steps for each command.\n\nIn redis-py 8.2.1:\n\n- `ConnectionPool` opens connections when it needs them, up to `max_connections` (default 100). When all are in use, it raises `MaxConnectionsError` at once.\n- `BlockingConnectionPool` (default 50 connections) waits up to `timeout` seconds (default 20) for a free one. Then it raises `ConnectionError`.\n\nBefore version 8.0, the normal pool had almost no limit. **Pool exhaustion** means that all connections are in use. Usual causes are slow commands, blocking commands and connections that the code does not return."
+        },
+        {
+          "id": "r3.1.sub.pool-or-shared",
+          "label": "Pool or shared connection",
+          "details": "There are two designs:\n\n- **Pool:** each thread or task has a connection for itself while its command runs. redis-py, Jedis and go-redis do this.\n- **Multiplexing:** all callers in the process share one connection, and the library matches replies to callers by their order. StackExchange.Redis does this. Lettuce and node-redis share one connection by default, and they also offer pools.\n\nA shared connection needs few sockets, and it can join commands into one write. But a blocking command such as `BLPOP` stops all callers on it. `WATCH` also needs a connection for itself, because the watched keys belong to the connection."
+        },
+        {
+          "id": "r3.1.sub.timeouts",
+          "label": "Timeouts and health checks",
+          "details": "Without a timeout, a thread can wait without end for a server that does not reply. redis-py has two values, and both are 5 seconds from version 8.0:\n\n- `socket_connect_timeout` limits the time to open a connection.\n- `socket_timeout` limits the wait for a reply.\n\nA blocking command needs a `socket_timeout` that is longer than its own timeout. `BLPOP q 30` with the default 5 seconds raises `TimeoutError`.\n\nA firewall can drop an idle connection without a message. `health_check_interval=30` sends a `PING` before a command if the connection was idle for 30 seconds. The default is 0, which means no check."
+        },
+        {
+          "id": "r3.1.sub.retries",
+          "label": "Retries and safe commands",
+          "details": "A **retry** sends a command again after a connection error or a timeout. **Backoff** makes the wait longer after each failure, and **jitter** adds a random part, so that clients do not retry together.\n\n`redis.Redis(...)` in version 8.2.1 retries up to 10 times, with random waits of at most 1 second. `Redis.from_url()` and a pool that you make yourself have **no** retries unless you pass `retry`.\n\nAfter a timeout, the client does not know if the server ran the command. A retry is safe only if a second run gives the same result (an **idempotent** command):\n\n- **Safe:** `GET`, a plain `SET`, `HSET`, `SADD`, `DEL`.\n- **Not safe:** `INCR`, `LPUSH`, `LPOP`, `BLPOP`, and `XADD` without an idempotency ID."
+        },
+        {
+          "id": "r3.1.sub.client-side-caching",
+          "label": "Client-side caching",
+          "details": "**Client-side caching** keeps replies in the memory of your application. The server tells the client when a cached key changes, so the client can remove the old copy.\n\n`CLIENT TRACKING ON` starts this on a connection. The server then remembers which keys the client read, and it sends an **invalidation message** after a change, an expiry or an eviction. In broadcasting mode, the client registers key prefixes instead, and the server keeps no list of keys for each client.\n\nIn redis-py, pass `cache_config=CacheConfig()`; it needs RESP3. The asyncio client does not support it. Use it for keys that you read often and change rarely."
+        },
+        {
+          "id": "r3.1.sub.operations",
+          "label": "Operations",
+          "details": "Each client connection uses a file descriptor and memory on the server. Three server settings control connections:\n\n- `maxclients` (default 10000) is the limit. Above it, the server replies `ERR max number of clients reached` and closes the new connection.\n- `timeout` (default 0, off) closes clients that are idle for this number of seconds. It does not apply to Pub/Sub clients or to clients in a blocking command.\n- `tcp-keepalive` (default 300 seconds) finds dead peers.\n\nThe number of connections can be as large as application processes × pool size. See the concern below for the terms and the best practices."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r3.1.link.pools-muxing",
+            "title": "Connection pools and multiplexing",
+            "url": "https://redis.io/docs/latest/develop/clients/pools-and-muxing/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "The best first page. Four diagrams show a pool at the start, a pool in use, a returned connection and a multiplexer. It says that a pool opens a few connections at the start, but redis-py opens them only when it needs them. It gives no pool sizes, and it does not explain exhaustion.",
+            "covers": [
+              "Connection pools",
+              "Pool or shared connection"
+            ]
+          },
+          {
+            "id": "r3.1.link.clients-docs",
+            "title": "Connect with Redis client API libraries",
+            "url": "https://redis.io/docs/latest/develop/clients/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "The list of official clients for nine languages, with a decision tree. It explains when to use Jedis or Lettuce, and node-redis or ioredis. It does not compare pools, timeouts or speed.",
+            "covers": [
+              "Official clients"
+            ]
+          },
+          {
+            "id": "r3.1.link.redis-py-guide",
+            "title": "redis-py guide (Python)",
+            "url": "https://redis.io/docs/latest/develop/clients/redis-py/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "Install redis-py, connect, and read a string and a hash. It explains `decode_responses` and the faster `hiredis` parser. It has no pools, no timeouts and no error handling.",
+            "covers": [
+              "redis-py basics"
+            ]
+          },
+          {
+            "id": "r3.1.link.talking-to-redis",
+            "title": "Talking to Redis: Clients, Configuration, and Performance Tuning",
+            "url": "https://redis.io/tutorials/operate/redis-at-scale/talking-to-redis/",
+            "source": "Redis tutorials",
+            "type": "tutorial",
+            "date": "2026-02-25",
+            "visual": "diagram",
+            "about": "A 12-minute overview of what a client does, why a pool helps, and the settings `maxclients` and `tcp-backlog`. It is general, so it has no redis-py defaults and no advice for retries.",
+            "covers": [
+              "What a client library does",
+              "Connection pools",
+              "Operations"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r3.1.link.redis-py-connect",
+            "title": "Connect to the server (redis-py)",
+            "url": "https://redis.io/docs/latest/develop/clients/redis-py/connect/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The main ways to connect with redis-py: URL, Cluster, Sentinel, TLS, client-side caching and a pool. The pool example calls `from_pool` three times on one pool. The source of 8.2.1 warns against this, because the first `close()` disconnects the pool for all. Use `Redis(connection_pool=pool)` to share a pool.",
+            "covers": [
+              "Official clients",
+              "redis-py basics",
+              "Connection pools",
+              "Client-side caching"
+            ]
+          },
+          {
+            "id": "r3.1.link.redis-py-prod",
+            "title": "Production usage (redis-py)",
+            "url": "https://redis.io/docs/latest/develop/clients/redis-py/produsage/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A checklist for retries, health checks, exceptions and timeouts, with the defaults from version 8.0. It does not say that `from_url()` has no retries by default; the retry page of redis-py does. It also does not warn about commands that are not safe to retry.",
+            "covers": [
+              "Timeouts and health checks",
+              "Retries and safe commands"
+            ]
+          },
+          {
+            "id": "r3.1.link.error-handling",
+            "title": "Error handling",
+            "url": "https://redis.io/docs/latest/develop/clients/error-handling/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "Error types for all clients, with flow charts: fail fast, fall back, retry with backoff, or log and continue. It names pool exhaustion as a configuration problem. It does not discuss a second run of the same write.",
+            "covers": [
+              "Retries and safe commands",
+              "Connection pools"
+            ]
+          },
+          {
+            "id": "r3.1.link.node-prod",
+            "title": "Production usage (node-redis)",
+            "url": "https://redis.io/docs/latest/develop/clients/nodejs/produsage/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The same checklist for JavaScript. Read the part about the offline queue: node-redis can send a command again after a reconnect. For pools, see `createClientPool` in the node-redis repository.",
+            "covers": [
+              "Official clients",
+              "Retries and safe commands",
+              "Timeouts and health checks"
+            ]
+          },
+          {
+            "id": "r3.1.link.go-prod",
+            "title": "Production usage (go-redis)",
+            "url": "https://redis.io/docs/latest/develop/clients/go/produsage/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The clearest page about pool settings: `PoolSize` (10 × `GOMAXPROCS`), `MinIdleConns`, `MaxActiveConns` and `PoolTimeout`. It also gives the retry and timeout defaults of go-redis. It says 3 seconds for reads and writes, but the source uses 5 seconds from version 9.22. It is useful for comparison, also if you use Python.",
+            "covers": [
+              "Official clients",
+              "Connection pools",
+              "Timeouts and health checks",
+              "Retries and safe commands"
+            ]
+          },
+          {
+            "id": "r3.1.link.lettuce-pool",
+            "title": "Connection Pooling (Lettuce)",
+            "url": "https://redis.github.io/lettuce/advanced-usage/connection-pooling/",
+            "source": "Lettuce reference",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "Explains why one thread-safe connection is sufficient in most cases, and why transactions and blocking commands need their own connection. The code is Java. It has no measurements.",
+            "covers": [
+              "Pool or shared connection"
+            ]
+          },
+          {
+            "id": "r3.1.link.csc-intro",
+            "title": "Client-side caching introduction",
+            "url": "https://redis.io/docs/latest/develop/clients/client-side-caching/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "Diagrams with and without a local cache, and a sequence diagram of the invalidation message. It lists the clients that support it and gives usage advice. It does not explain broadcasting mode.",
+            "covers": [
+              "Client-side caching"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r3.1.link.aws-retries",
+            "title": "Timeouts, retries, and backoff with jitter",
+            "url": "https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter",
+            "source": "Amazon Builders' Library",
+            "type": "article",
+            "date": "2019-12-05",
+            "visual": "",
+            "about": "How Amazon chooses timeouts, why retries can make an overload worse, and why jitter helps. It explains idempotent calls. It is about services in general, so it does not name Redis commands.",
+            "covers": [
+              "Timeouts and health checks",
+              "Retries and safe commands"
+            ]
+          },
+          {
+            "id": "r3.1.link.redis-py-retry",
+            "title": "Retry Helpers (redis-py)",
+            "url": "https://redis.readthedocs.io/en/stable/retry.html",
+            "source": "redis-py docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The exact retry rules of redis-py, also for Cluster. It states that the default of 10 retries applies only when `Redis(...)` makes the pool itself. It does not list commands that are unsafe to retry.",
+            "covers": [
+              "Retries and safe commands"
+            ]
+          },
+          {
+            "id": "r3.1.link.redis-py-source",
+            "title": "redis-py connection.py (8.2.1)",
+            "url": "https://github.com/redis/redis-py/blob/v8.2.1/redis/connection.py",
+            "source": "redis-py source on GitHub",
+            "type": "repo",
+            "date": "2026-12-14",
+            "visual": "",
+            "about": "The source of the pools. Read `ConnectionPool`, `make_connection` and `BlockingConnectionPool` for the limits and the errors. The timeout and retry values are in `_defaults.py`. It is a long file without diagrams.",
+            "covers": [
+              "Connection pools",
+              "redis-py basics",
+              "Retries and safe commands"
+            ]
+          },
+          {
+            "id": "r3.1.link.resp-spec",
+            "title": "Redis serialization protocol specification",
+            "url": "https://redis.io/docs/latest/develop/reference/protocol-spec/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The full definition of RESP2 and RESP3, with each type and its first byte. It also explains the `HELLO` handshake and push messages. Read it if you want to understand network traces or write a client.",
+            "covers": [
+              "What a client library does"
+            ]
+          },
+          {
+            "id": "r3.1.link.csc-reference",
+            "title": "Client-side caching reference",
+            "url": "https://redis.io/docs/latest/develop/reference/client-side-caching/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The server side: the invalidation table and its memory limit, opt-in caching, broadcasting mode, and a race between a reply and an invalidation. It is for library authors, and it has no Python code.",
+            "covers": [
+              "Client-side caching"
+            ]
+          }
+        ],
+        "more": [
+          {
+            "id": "r3.1.link.hello-cmd",
+            "title": "HELLO",
+            "url": "https://redis.io/docs/latest/commands/hello/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The reference for the handshake, with the reply for RESP2 and RESP3. It says that connections start in RESP2. It does not explain how each client library uses the command.",
+            "covers": [
+              "What a client library does"
+            ]
+          }
+        ],
+        "notRecommended": [
+          {
+            "id": "r3.1.link.adhdecode-pool",
+            "title": "Redis Connection Pooling: Configure Clients for Production (2026)",
+            "url": "https://adhdecode.com/articles/redis/redis-connection-pooling-clients/",
+            "source": "ADHDecode",
+            "type": "article",
+            "date": "2026-04-18",
+            "visual": "",
+            "about": "A short text about `ConnectionPool`, `max_connections` and pool timeouts in redis-py.",
+            "covers": [
+              "Connection pools"
+            ],
+            "reason": "Several statements do not match redis-py 8.2.1. A normal `ConnectionPool` does not wait when it is full; it raises an error. It is not a first-in, first-out queue, and the exception `ConnectionPoolTimeoutError` does not exist."
+          }
+        ]
+      },
+      "blogs": [
+        {
+          "id": "r3.1.blog.headout-connections",
+          "title": "Nice to meet you, Redis. For the 75,000th time",
+          "url": "https://backstage.headout.com/nice-to-meet-you-redis-for-the-75-000th-time/",
+          "company": "Headout",
+          "source": "Headout Studio (engineering)",
+          "date": "2026-06-17",
+          "problem": "API failures increased for short times during deployments. The services opened about 20,000 new Redis connections each minute, and about 75,000 at the peak. One path used `RedisTemplate` with Lettuce and no pool settings, so each command opened and closed a connection.",
+          "change": "The team added connection pools for reads and writes in all applications. In a separate step, they measured active, idle and pending connections, and then they made pools that were too large smaller.",
+          "result": "New connections went from about 20,000 to about 20 each minute. The mean `GET` latency through `RedisTemplate` went from about 0.03 ms to 0.015 ms, and the post credits the open connections. Current connections went from about 900 to 500. The post does not say which step caused this. It calls the reduction 55%, but the numbers give about 44%.",
+          "covers": [
+            "Connection pools",
+            "Operations"
+          ]
+        }
+      ],
+      "choose": {
+        "when": [
+          {
+            "text": "Choose a **pool** when many threads or tasks send commands at the same time with a synchronous client.",
+            "why": "Each caller gets a connection for itself, so one slow reply does not delay the other callers in the client."
+          },
+          {
+            "text": "Choose a **pool** when you use blocking commands such as `BLPOP` or `XREAD BLOCK`.",
+            "why": "A blocking command holds its connection until it ends. On a shared connection, all other callers wait."
+          },
+          {
+            "text": "Choose a **pool** when you use `WATCH` with a transaction.",
+            "why": "The watched keys and the `MULTI` state belong to one connection. Two callers on the same connection mix their commands."
+          },
+          {
+            "text": "Choose a **pool** when replies are large.",
+            "why": "A large reply on a shared connection delays all replies behind it."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "Avoid a pool for each request or each function call.",
+            "why": "A new pool opens new connections, so you pay the setup cost again and gain nothing."
+          },
+          {
+            "text": "Avoid a large pool in each of many small processes.",
+            "why": "1000 processes × 100 connections can reach 100000, far above the default `maxclients` of 10000."
+          },
+          {
+            "text": "Avoid a pool when your client shares one connection safely and all commands are short.",
+            "why": "One connection for each process keeps the server load low, and the library can join commands into one write."
+          },
+          {
+            "text": "Avoid a larger pool as the answer to slow commands.",
+            "why": "More connections only move the queue to the server, because its main thread runs commands one after the other."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "`ConnectionPool` (fails when full)",
+            "chooseWhen": "You want an immediate error, for example to fall back to the database.",
+            "avoidWhen": "Short load peaks are normal and a small wait is acceptable."
+          },
+          {
+            "option": "`BlockingConnectionPool` (waits when full)",
+            "chooseWhen": "You want a hard connection limit and can wait for a short time.",
+            "avoidWhen": "The default wait of 20 seconds is longer than your request limit. Set a lower `timeout`."
+          },
+          {
+            "option": "One multiplexed connection",
+            "chooseWhen": "Many short commands from an asynchronous client, or a strict limit on connections.",
+            "avoidWhen": "You use blocking commands, `WATCH` or large replies."
+          },
+          {
+            "option": "A proxy between clients and Redis",
+            "chooseWhen": "Many short-lived processes that cannot share a pool, such as serverless functions.",
+            "avoidWhen": "One more network step and one more system to operate are not acceptable."
+          }
+        ]
+      },
+      "concerns": [
+        {
+          "id": "r3.1.con.operations",
+          "label": "Operations",
+          "terms": [
+            {
+              "term": "maxclients",
+              "text": "The server setting that limits connected clients. The default is 10000, or less if the operating system permits fewer open files."
+            },
+            {
+              "term": "connected_clients",
+              "text": "The field of `INFO clients` that shows the current number of client connections."
+            },
+            {
+              "term": "rejected_connections",
+              "text": "The field of `INFO stats` that counts connections that the server refused because of `maxclients`."
+            },
+            {
+              "term": "connection churn",
+              "text": "Many connections that open and close in a short time. The total can look normal while the server does much extra work."
+            },
+            {
+              "term": "connection storm",
+              "text": "Many clients that connect at the same moment, for example after a deployment or a failover."
+            },
+            {
+              "term": "tcp-keepalive",
+              "text": "The interval of small TCP messages that find dead peers and keep network devices from dropping the connection."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r3.1.bp.one-client",
+              "text": "Make one client for each process at startup, and use it for all requests.",
+              "why": "A client for each request opens a new connection each time. In a local test, 1000 `PING` calls took about 0.2 seconds with one client and 1.8 seconds with 1000 clients.",
+              "whyNot": "After a `fork`, let each child process make its own client. redis-py finds a fork and resets the pool, but other libraries can share a broken socket."
+            },
+            {
+              "id": "r3.1.bp.budget-connections",
+              "text": "Calculate processes × pool size for all services, and keep the sum well below `maxclients`.",
+              "why": "At the limit, the server refuses new connections, and this can include your monitoring and your own `redis-cli`.",
+              "whyNot": "You cannot fix a bad sum only with a higher `maxclients`. Each connection also uses memory and a file descriptor."
+            },
+            {
+              "id": "r3.1.bp.explicit-limits",
+              "text": "Set timeouts, retries and the pool size in your code, also if the defaults are good today.",
+              "why": "redis-py 8.0 changed all of them: no timeout became 5 seconds, 3 retries became 10, and the pool got a limit of 100.",
+              "whyNot": "For a small script, the defaults are sufficient."
+            },
+            {
+              "id": "r3.1.bp.name-clients",
+              "text": "Give each service a name with `client_name`, and look at `CLIENT LIST` when the count grows.",
+              "why": "The name shows which service opens too many connections. `CLIENT LIST` also shows the age and the idle time.",
+              "whyNot": "No safe exception for a server that several services use. On a private test server, it is not necessary."
+            },
+            {
+              "id": "r3.1.bp.watch-churn",
+              "text": "Monitor the change of `total_connections_received`, not only `connected_clients`.",
+              "why": "Churn does not show in the current number of clients. Headout found 20,000 new connections each minute behind a normal total.",
+              "whyNot": "Short jobs open a connection for each run, so a low, steady rate is normal."
+            }
+          ],
+          "links": [
+            {
+              "id": "r3.1.link.client-handling",
+              "title": "Redis client handling",
+              "url": "https://redis.io/docs/latest/develop/reference/clients/",
+              "source": "Redis docs",
+              "type": "docs",
+              "date": "current docs (checked 2026-12-22)",
+              "visual": "",
+              "about": "How the server accepts clients: `maxclients` and the file limit, output buffer limits, client eviction, `timeout` and TCP keepalive. It calls the 1 GB query buffer limit fixed, but `redis.conf` has the setting `client-query-buffer-limit`. It does not cover the client side.",
+              "covers": [
+                "Operations"
+              ]
+            },
+            {
+              "id": "r3.1.link.redis-conf",
+              "title": "redis.conf (8.12.2)",
+              "url": "https://github.com/redis/redis/blob/8.12.2/redis.conf",
+              "source": "Redis source on GitHub",
+              "type": "reference",
+              "date": "2026-12-08",
+              "visual": "",
+              "about": "The example configuration file. Search for `maxclients`, `timeout`, `tcp-keepalive` and `maxmemory-clients`. The comments explain that a cluster node also uses connections for the cluster bus. They give no advice for pool sizes.",
+              "covers": [
+                "Operations"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r3.1.q.why-pool",
+          "q": "Why does an application use a connection pool for Redis?",
+          "a": "A new connection costs a TCP handshake, possibly a TLS handshake, and a login. For a short command such as `GET`, this costs more than the command. A pool keeps connections open and lends them to threads. It also limits how many connections one process opens. The server benefits too, because it accepts fewer new connections."
+        },
+        {
+          "id": "r3.1.q.resp3",
+          "q": "What is the difference between RESP2 and RESP3, and how does a client select one?",
+          "a": "RESP is the protocol between client and server. RESP2 has few types, so `HGETALL` returns a flat array, and the client must know that it is a map. RESP3 has types for maps, sets, doubles and booleans. It also has push messages, which client-side caching can use on the same connection. A connection starts with RESP2, and `HELLO 3` changes it. redis-py uses RESP3 by default from version 8.0."
+        },
+        {
+          "id": "r3.1.q.pool-exhausted",
+          "q": "What goes wrong if all connections of a redis-py pool are in use?",
+          "a": "With `ConnectionPool`, the next command raises `MaxConnectionsError` (\"Too many connections\") at once. With `BlockingConnectionPool`, the caller waits up to `timeout` seconds and then gets `ConnectionError`. First look for the cause:\n\n- blocking commands that hold connections\n- slow commands or large replies\n- pipelines or Pub/Sub objects that the code does not close\n- more threads than connections\n\nA larger pool is the correct answer mainly in the last case."
+        },
+        {
+          "id": "r3.1.q.retry-incr",
+          "q": "What goes wrong if a client retries `INCR` after a timeout?",
+          "a": "A timeout tells the client only that no reply came. The server can run the command after the client stopped waiting. The retry then adds 1 a second time, and the counter is too high. The user sees no error, because the second call succeeds. Turn off retries for such commands, or make the write idempotent. For example, use `SET` with a computed value, or store a request ID in the same transaction."
+        },
+        {
+          "id": "r3.1.q.blpop-timeout",
+          "q": "A worker calls `BLPOP jobs 30` with redis-py 8 and gets `TimeoutError`. Why?",
+          "a": "The default `socket_timeout` is 5 seconds from redis-py 8.0. The client stops waiting for the reply before the 30 seconds of `BLPOP` end. With the default retries, it sends `BLPOP` again, so the error comes much later. If the server has not seen the disconnect yet, it can send a job to the old connection, and nobody receives it. Use a separate client for blocking commands, with a `socket_timeout` longer than the blocking time."
+        },
+        {
+          "id": "r3.1.q.from-url",
+          "q": "A team changes `redis.Redis(host=...)` to `redis.Redis.from_url(...)`. What can change in production?",
+          "a": "In redis-py 8.2.1, `Redis(...)` passes a default policy of 10 retries with backoff to its pool. `from_url()` makes the pool first, and that pool has no retries. A short network failure that was invisible before now raises `ConnectionError`. The timeouts stay at 5 seconds in both cases. Pass a `Retry` object in `retry` to `from_url()` to get the same behaviour."
+        },
+        {
+          "id": "r3.1.q.maxclients",
+          "q": "The server replies `ERR max number of clients reached`. What do you check?",
+          "a": "- Compare `connected_clients` with `maxclients` in `INFO clients`.\n- Use `CLIENT LIST` to group the connections by name and address.\n- Look for clients that the code makes for each request, and for large idle pools.\n- Calculate processes × pool size after the last scaling step.\n- Check the server log, because Redis lowers `maxclients` if the limit of open files is too low.\n\nA higher `maxclients` gives time, but it does not repair a leak."
+        },
+        {
+          "id": "r3.1.q.mux-or-pool",
+          "q": "When is one shared connection better than a pool, and when is it worse?",
+          "a": "A shared connection uses one socket for each process, so thousands of processes stay below `maxclients`. The library can also put many commands into one write. It is worse for blocking commands, because one `BLPOP` stops all callers. It is also worse for `WATCH`, because the watch state belongs to the connection. One very large reply delays all replies behind it. Many systems use a shared connection for short commands and a small pool for the others."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r3.1.pr.churn",
+          "task": "Install `redis==8.2.1` with `pip`. Connect one client and send `PING`. Read `total_connections_received` with `r.info(\"stats\")`. Send 1000 `PING` commands with this client. Then make a new client for each of 1000 `PING` commands, and close each one. Measure both times.",
+          "check": "The first loop does not change the counter. The second loop adds 1000. The second loop is several times slower; in one Docker test, it took 1.8 seconds and the first loop took 0.2 seconds."
+        },
+        {
+          "id": "r3.1.pr.exhaustion",
+          "task": "Make `redis.Redis(max_connections=2)`. Start 5 threads that each call `blpop(\"empty\", 1)`. Repeat with a `BlockingConnectionPool` with 2 connections and `timeout=5`.",
+          "check": "With the normal pool, 2 calls return `None`, and 3 raise `MaxConnectionsError: Too many connections`. With the blocking pool, all 5 calls return `None`, and the test takes about 3 seconds."
+        },
+        {
+          "id": "r3.1.pr.defaults",
+          "task": "Get one connection with `conn = r.connection_pool.get_connection()`. Print `conn.retry.get_retries()`, `conn.socket_timeout` and `conn.protocol`. Do this for `redis.Redis()` and for `redis.Redis.from_url(\"redis://localhost\")`.",
+          "check": "With redis-py 8.2.1, the first client prints 10, 5 and 3. The second client prints 0, 5 and 3. Only the number of retries is different."
+        },
+        {
+          "id": "r3.1.pr.double-incr",
+          "task": "Delete the key `cnt`. Make `redis.Redis(socket_timeout=1)` and send `PING`. Stop the server process with `docker pause <container>`. Call `incr(\"cnt\")` in Python. Run `docker unpause <container>` after about 3 seconds.",
+          "check": "`incr` returns 2 without an error, although your code called it one time. The server ran the first command after the client gave up, and then it ran the retry."
+        },
+        {
+          "id": "r3.1.pr.maxclients",
+          "task": "On a test server, run `CONFIG SET maxclients 2` in one open `redis-cli` session. Open a second session and send `PING`. Run `redis-cli PING` in a third terminal. Then set the value back to 10000 in the first session.",
+          "check": "The third terminal shows `ERR max number of clients reached`. In the first session, `INFO stats` shows `rejected_connections` with 1 or more."
+        }
+      ]
+    },
+    {
+      "id": "r3.2",
+      "title": "Pipelining",
+      "before": [
+        "r3.1"
+      ],
+      "plain": "Pipelining is like a shopping list: you give the whole list to the shop one time, and you do not walk back for each item. The client sends many commands without a wait, and then it reads all replies together.",
+      "subtopics": [
+        {
+          "id": "r3.2.sub.round-trips",
+          "label": "Round trips and system calls",
+          "details": "The **round-trip time** (RTT) is the time for a request to reach the server and for the reply to come back. A client that waits for each reply pays one RTT for each command. With an RTT of 1 ms, 1000 commands need at least 1 second, although Redis works for only a small part of it.\n\nA **pipeline** sends the commands together, so the client waits for about one RTT for the whole batch.\n\nThere is a second gain. Without a pipeline, the server needs one read and one write **system call** (a request to the operating system) for each command. In a local test, 1000 `SET` commands caused about 1000 reads, and one pipeline with the same commands caused 4. Thus a pipeline is also faster on the same machine, where the RTT is very small."
+        },
+        {
+          "id": "r3.2.sub.batch-memory",
+          "label": "Batch size and memory",
+          "details": "The server runs the commands and keeps the replies in an **output buffer** until the client reads them. The client also keeps all commands and all replies of the batch in memory. For normal clients, the default `client-output-buffer-limit` is 0, which means no limit.\n\nIn a test, a client sent 10,000 `GET` commands for a 10 KB value and did not read the replies. The output buffer of this client grew to 99 MB.\n\nSend large jobs in batches. The Redis docs give 10,000 commands as an example of a reasonable batch. Use smaller batches when the replies are large. A larger batch gives less and less extra speed."
+        },
+        {
+          "id": "r3.2.sub.order-errors",
+          "label": "Reply order and errors",
+          "details": "Redis answers the commands of one connection in the order of arrival. The client matches reply 3 to command 3, because the replies have no ID.\n\nAn error in one command does not stop the commands after it. The reply list then has an error in that position:\n\n```\nSET n 1    -> OK\nINCR text  -> ERR value is not an integer or out of range\nINCR n     -> 2\n```\n\nA command cannot use the reply of an earlier command in the same pipeline, because the client has not read it yet. If the connection breaks, the client does not know which commands ran."
+        },
+        {
+          "id": "r3.2.sub.redis-py",
+          "label": "redis-py pipelines",
+          "details": "`pipe = r.pipeline()` collects commands on the client. `pipe.execute()` sends them and returns a list of replies.\n\n- **The default is `transaction=True`.** redis-py then puts `MULTI` and `EXEC` around the commands. Use `r.pipeline(transaction=False)` for a plain pipeline.\n- **`execute()` raises the first error**, but the server ran the other commands. With `raise_on_error=False`, the errors are in the list.\n- **Retries repeat the full batch.** After a timeout, the retry policy of the client sends all commands again. A pipeline with `INCR` can then count twice.\n\nUse `with r.pipeline() as pipe:`, so that the connection always goes back to the pool."
+        },
+        {
+          "id": "r3.2.sub.alternatives",
+          "label": "Pipeline, MGET, transaction or script",
+          "details": "A pipeline is **not atomic**: commands of other clients can run between its commands. In a test, a second client saw 51 different middle values of a counter during one large pipeline. With `transaction=True`, it saw none.\n\n- `MGET` and `MSET` are one command, so they are atomic and usually faster. They work only for strings.\n- `MULTI`/`EXEC` runs a fixed list of commands with no other client between them.\n- A Lua script can read a value, decide and write, all on the server.\n\nYou can also put a transaction or a script call inside a pipeline."
+        },
+        {
+          "id": "r3.2.sub.auto-pipelining",
+          "label": "Auto-pipelining",
+          "details": "With **auto-pipelining**, the library makes the batches. Your code calls normal commands, and the library writes the waiting commands together.\n\n- node-redis does this for commands from the same tick of the event loop, for example with `Promise.all`.\n- ioredis does it with the option `enableAutoPipelining: true`.\n- Lettuce sends commands from many threads over one connection without a wait for each reply.\n\nIt helps only when many commands are in progress at the same time. A loop that waits for each reply (`await` in each step) still pays one RTT for each command. redis-py does not do this; use an explicit pipeline."
+        },
+        {
+          "id": "r3.2.sub.cluster",
+          "label": "Pipelines in Redis Cluster",
+          "details": "In Redis Cluster, each key belongs to one of 16384 **hash slots**, and each node serves a part of the slots. One connection goes to one node, so a client must split the batch.\n\n`RedisCluster.pipeline()` in redis-py groups the commands by node, sends one batch to each node, and returns the replies in your order. The keys can be in different slots, because each command is separate. There is no atomicity over nodes. In cluster mode, the pipeline of redis-py is not a transaction by default.\n\nA single `MGET` or a transaction still needs all its keys in one slot. Phase 5 explains slots and hash tags."
+        },
+        {
+          "id": "r3.2.sub.mass-insertion",
+          "label": "Mass insertion",
+          "details": "**Mass insertion** loads a large amount of data in one job. `redis-cli --pipe` reads commands from standard input and sends them as fast as possible. It reads the replies at the same time, so the output buffer stays small.\n\nThe docs recommend input in the RESP format, because it is safe for any bytes. Plain lines such as `SET key value` also work for simple values. At the end, the tool prints a summary such as `errors: 0, replies: 100000`.\n\nThe tool shows server errors, but it does not stop at the first one. It returns exit code 1 if there was an error."
+        },
+        {
+          "id": "r3.2.sub.performance",
+          "label": "Performance",
+          "details": "Pipelining is usually the first thing to try when an application sends many small commands. It reduces the wait time of the client and the CPU time that the server uses for system calls.\n\nIt does not make a slow command faster. One slow command in the batch delays all replies behind it, because the server keeps the order. See the concern below for the terms and the best practices."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r3.2.link.talking-to-redis",
+            "title": "Talking to Redis: Clients, Configuration, and Performance Tuning",
+            "url": "https://redis.io/tutorials/operate/redis-at-scale/talking-to-redis/",
+            "source": "Redis tutorials",
+            "type": "tutorial",
+            "date": "2026-02-25",
+            "visual": "diagram",
+            "about": "Read the section \"What is Redis pipelining?\". It has the best simple picture of the idea: four requests with and without a pipeline, side by side. The text is short, and it does not cover errors, memory or atomicity.",
+            "covers": [
+              "Round trips and system calls"
+            ]
+          },
+          {
+            "id": "r3.2.link.pipelining-docs",
+            "title": "Redis pipelining",
+            "url": "https://redis.io/docs/latest/develop/using-commands/pipelining/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "The main page for this topic. It explains the RTT, the system calls, the memory for queued replies and the batch size of 10,000. A graph shows the speed for longer pipelines. It does not say clearly that a pipeline is not atomic, and it does not cover errors or Cluster.",
+            "covers": [
+              "Round trips and system calls",
+              "Batch size and memory",
+              "Reply order and errors",
+              "Pipeline, MGET, transaction or script"
+            ]
+          },
+          {
+            "id": "r3.2.link.redis-py-transpipe",
+            "title": "Pipelines and transactions (redis-py)",
+            "url": "https://redis.io/docs/latest/develop/clients/redis-py/transpipe/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "Short examples for `pipeline()`, chained calls and `transaction=False`. The second half is about `WATCH`, which topic R3.3 explains. It does not explain `raise_on_error` or retries.",
+            "covers": [
+              "redis-py pipelines"
+            ]
+          },
+          {
+            "id": "r3.2.link.ie-video",
+            "title": "Pipelining, MULTI and Lua — Why One Command at a Time Is Not Enough",
+            "url": "https://www.youtube.com/watch?v=-QnOYJPWIbg",
+            "source": "Internal Engineering (YouTube)",
+            "type": "video",
+            "date": "2026-09-06",
+            "visual": "video",
+            "about": "A video of about 19 minutes. Its chapters draw the round trip, explain pipelining and its limits, and include a decision chart. The course author checked the description and the chapter list, but not the video itself.",
+            "covers": [
+              "Round trips and system calls",
+              "Pipeline, MGET, transaction or script"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r3.2.link.oneuptime-pipelines",
+            "title": "How to Use Redis Pipelines for Performance",
+            "url": "https://oneuptime.com/blog/post/2026-01-25-redis-pipelines-performance/view",
+            "source": "OneUptime blog",
+            "type": "article",
+            "date": "2026-01-25",
+            "visual": "diagram",
+            "about": "Two sequence diagrams, then code for redis-py, ioredis and Jedis. It shows batches, errors with `raise_on_error=False`, and commands that depend on each other. The times are examples, not results from production.",
+            "covers": [
+              "Round trips and system calls",
+              "Batch size and memory",
+              "Reply order and errors",
+              "redis-py pipelines"
+            ]
+          },
+          {
+            "id": "r3.2.link.redis-py-advanced",
+            "title": "Advanced Features (redis-py)",
+            "url": "https://redis.readthedocs.io/en/stable/advanced_features.html",
+            "source": "redis-py docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The reference for pipelines in redis-py, also in a cluster: grouping by node, reply order and the one-slot rule for transactions. It does not explain the retry of a full batch.",
+            "covers": [
+              "redis-py pipelines",
+              "Pipelines in Redis Cluster"
+            ]
+          },
+          {
+            "id": "r3.2.link.percona-pipelining",
+            "title": "Pipelining and Transactions in Redis and Valkey",
+            "url": "https://www.percona.com/blog/pipelining-and-transactions-in-redis-and-valkey/",
+            "source": "Percona blog",
+            "type": "article",
+            "date": "2026-04-13",
+            "visual": "",
+            "about": "A clear comparison of pipelines, transactions, Lua and functions, with a part about clusters. It suggests about 1000 commands for each batch. It says that most clients send to cluster nodes one after the other, but the redis-py docs say in parallel.",
+            "covers": [
+              "Pipeline, MGET, transaction or script",
+              "Reply order and errors",
+              "Batch size and memory",
+              "Pipelines in Redis Cluster"
+            ]
+          },
+          {
+            "id": "r3.2.link.node-transpipe",
+            "title": "Pipelines and transactions (node-redis)",
+            "url": "https://redis.io/docs/latest/develop/clients/nodejs/transpipe/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "Shows automatic pipelining with `Promise.all()` and explicit pipelines with `execAsPipeline()`. It explains the different behaviour of the two after a lost connection. It gives no measurements.",
+            "covers": [
+              "Auto-pipelining"
+            ]
+          },
+          {
+            "id": "r3.2.link.bulk-loading",
+            "title": "Bulk loading",
+            "url": "https://redis.io/docs/latest/develop/clients/patterns/bulk-loading/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "How to generate RESP and send it with `redis-cli --pipe`, and how the tool finds the last reply. The code is Ruby. It does not mention that plain command lines also work, or the exit code after an error.",
+            "covers": [
+              "Mass insertion"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r3.2.link.lettuce-pipelining",
+            "title": "Pipelining and command flushing (Lettuce)",
+            "url": "https://redis.github.io/lettuce/advanced-usage/pipelining/",
+            "source": "Lettuce reference",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "Explains how a shared connection sends commands without a wait, and when to control the flush yourself. It warns about shared connections with blocking commands. The code is Java.",
+            "covers": [
+              "Auto-pipelining"
+            ]
+          },
+          {
+            "id": "r3.2.link.centrifugo-rueidis",
+            "title": "Improving Centrifugo Redis Engine throughput and allocation efficiency with Rueidis Go library",
+            "url": "https://centrifugal.dev/blog/2022/12/20/improving-redis-engine-performance",
+            "source": "Centrifugal Labs blog",
+            "type": "article",
+            "date": "2022-12-20",
+            "visual": "diagram",
+            "about": "A long text about automatic batches in Go. It shows how a delay of 100 µs makes larger batches and reduces the CPU use of Redis. The numbers are benchmarks on one laptop, not production data. The Go libraries are newer now.",
+            "covers": [
+              "Auto-pipelining",
+              "Performance",
+              "Round trips and system calls"
+            ]
+          },
+          {
+            "id": "r3.2.link.networking-c",
+            "title": "redis/src/networking.c (8.12.2)",
+            "url": "https://github.com/redis/redis/blob/8.12.2/src/networking.c",
+            "source": "Redis source on GitHub",
+            "type": "repo",
+            "date": "2026-12-08",
+            "visual": "",
+            "about": "Read `readQueryFromClient`. The server usually reads about 16 KB from one client, runs the commands in it, and then serves other clients. This explains why other commands can run in the middle of a large pipeline. It is C code without a diagram.",
+            "covers": [
+              "Pipeline, MGET, transaction or script",
+              "Round trips and system calls"
+            ]
+          }
+        ],
+        "more": [
+          {
+            "id": "r3.2.link.ioredis-readme",
+            "title": "ioredis README: Autopipelining",
+            "url": "https://github.com/redis/ioredis#autopipelining",
+            "source": "ioredis on GitHub",
+            "type": "repo",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The section \"Autopipelining\" explains the option and the use in a cluster, with one pipeline for each node. The project gives 35% to 50% more throughput in its own benchmark. It lists no risks.",
+            "covers": [
+              "Auto-pipelining",
+              "Pipelines in Redis Cluster"
+            ]
+          }
+        ],
+        "notRecommended": [
+          {
+            "id": "r3.2.link.last9-pipeline",
+            "title": "How to Make the Most of Redis Pipeline",
+            "url": "https://last9.io/blog/how-to-make-the-most-of-redis-pipeline/",
+            "source": "Last9 blog",
+            "type": "article",
+            "date": "2025-03-07",
+            "visual": "",
+            "about": "A guide with code for several languages and a table of speeds for different batch sizes.",
+            "covers": [
+              "Round trips and system calls",
+              "Batch size and memory"
+            ],
+            "reason": "The speed table gives round numbers without a test setup, so you cannot check them. The Redis docs and your own `redis-benchmark -P` run are better sources."
+          }
+        ]
+      },
+      "blogs": [
+        {
+          "id": "r3.2.blog.swiggy-feature-store",
+          "title": "Optimizing batch writes to Redis using Pipelining",
+          "url": "https://web.archive.org/web/20230103143619/https://bytes.swiggy.com/optimizing-batch-writes-to-redis-using-pipelining-d480ebaf4653",
+          "company": "Swiggy",
+          "source": "Swiggy Bytes (Internet Archive copy)",
+          "date": "2023-01-03",
+          "problem": "Swiggy runs thousands of jobs each day that write machine learning features to Redis on AWS ElastiCache. The writes to Redis took 50% to 70% of the job time. The jobs were about 40% of the platform maintenance cost.",
+          "change": "The team changed single writes to pipelined writes with Jedis 4 in cluster mode. A wrapper sends each batch at a set size and retries failed commands with exponential backoff.",
+          "result": "In a test with a few jobs that write much data, the time for Redis writes dropped by 90%. The post says that this gave a cost reduction of roughly 60% for Databricks and AWS EC2. It also reports a lower CPU use of Redis, but without a number in the text.",
+          "covers": [
+            "Round trips and system calls",
+            "Pipelines in Redis Cluster"
+          ]
+        }
+      ],
+      "choose": {
+        "when": [
+          {
+            "text": "You send many commands, and no command needs the reply of another one.",
+            "why": "The client waits for about one round trip for the full batch."
+          },
+          {
+            "text": "The commands have different types or keys, such as `HSET`, `EXPIRE` and `ZADD`.",
+            "why": "No single multi-key command can do this work, but a pipeline accepts any mix."
+          },
+          {
+            "text": "The network between client and server is slow.",
+            "why": "The gain grows with the RTT. Between two regions, it can be very large."
+          },
+          {
+            "text": "You load or export much data in batches.",
+            "why": "A pipeline also reduces the system calls of the server, so the total throughput is higher."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "The next command depends on an earlier reply.",
+            "why": "The client reads the replies only at the end. Use a Lua script, or `WATCH` with a transaction."
+          },
+          {
+            "text": "Other clients must not see a half-finished change.",
+            "why": "A plain pipeline is not atomic. Use `MULTI`/`EXEC` or a script."
+          },
+          {
+            "text": "One command does the same work, such as `MGET`, `MSET` or `HMGET`.",
+            "why": "One command has less protocol work, and it is atomic."
+          },
+          {
+            "text": "The batch has commands that are not safe to repeat, and the client retries.",
+            "why": "After a timeout, a retry can run the full batch a second time."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "Pipeline",
+            "chooseWhen": "Many independent commands of any type.",
+            "avoidWhen": "You need atomicity or a decision between the commands."
+          },
+          {
+            "option": "`MGET`, `MSET`, `HMGET`",
+            "chooseWhen": "Many strings, or many fields of one hash.",
+            "avoidWhen": "The keys have other types, or they are in different slots of a cluster."
+          },
+          {
+            "option": "`MULTI`/`EXEC`",
+            "chooseWhen": "A fixed group of writes that must run without other commands between them.",
+            "avoidWhen": "You must read a value first and decide. Then you also need `WATCH`."
+          },
+          {
+            "option": "Lua script or function",
+            "chooseWhen": "Read, decide and write in one step on the server.",
+            "avoidWhen": "The logic is long. A script blocks all other clients while it runs."
+          }
+        ]
+      },
+      "concerns": [
+        {
+          "id": "r3.2.con.performance",
+          "label": "Performance",
+          "terms": [
+            {
+              "term": "RTT",
+              "text": "Round-trip time: the time for a request to go to the server and for the reply to come back."
+            },
+            {
+              "term": "throughput",
+              "text": "The number of commands that the server completes in one second."
+            },
+            {
+              "term": "system call",
+              "text": "A request from a program to the operating system, for example to read from a socket."
+            },
+            {
+              "term": "output buffer",
+              "text": "The memory in the server that holds replies until the client reads them. `CLIENT LIST` shows it as `omem`."
+            },
+            {
+              "term": "batch size",
+              "text": "The number of commands that the client sends before it reads the replies."
+            },
+            {
+              "term": "head-of-line blocking",
+              "text": "One slow reply delays all replies behind it on the same connection."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r3.2.bp.batch-loops",
+              "text": "Look for loops that send one command for each item, and send them in a pipeline.",
+              "why": "The loop pays one round trip for each item. In a local Docker test, 10,000 `SET` calls took 3.4 seconds in a loop and 0.13 seconds in a pipeline.",
+              "whyNot": "For two or three commands on a fast network, the gain is small, and simple code can be better."
+            },
+            {
+              "id": "r3.2.bp.limit-batch",
+              "text": "Set a limit for the batch size, for example 1000 commands, and measure other values.",
+              "why": "The server and the client keep all replies of the batch in memory. A very large batch also makes one long wait before your code sees the first reply.",
+              "whyNot": "For small replies and a slow network, 10,000 commands can be a better size."
+            },
+            {
+              "id": "r3.2.bp.check-each-reply",
+              "text": "Check each reply for an error, or let `execute()` raise the first one.",
+              "why": "One failed command does not stop the others. With `raise_on_error=False` and no check, nobody sees the error.",
+              "whyNot": "For data that you can lose, such as cache writes, a counter of errors in your metrics is sufficient."
+            },
+            {
+              "id": "r3.2.bp.say-transaction",
+              "text": "Write `transaction=False` or `transaction=True` in each redis-py pipeline.",
+              "why": "The default adds `MULTI` and `EXEC`. The reader of the code then knows if the batch must be atomic.",
+              "whyNot": "No safe exception, but the cost of the default is small: 0.16 and 0.13 seconds for 10,000 commands in the same test."
+            }
+          ],
+          "links": [
+            {
+              "id": "r3.2.link.latency-docs",
+              "title": "Diagnosing latency issues",
+              "url": "https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/",
+              "source": "Redis docs",
+              "type": "docs",
+              "date": "current docs (checked 2026-12-22)",
+              "visual": "",
+              "about": "Read the part \"Latency induced by network and communication\". It ranks the options: one connection for a long time, then multi-key commands, then pipelines. It does not explain batch sizes.",
+              "covers": [
+                "Performance",
+                "Pipeline, MGET, transaction or script"
+              ]
+            },
+            {
+              "id": "r3.2.link.benchmark-docs",
+              "title": "Redis benchmark",
+              "url": "https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/benchmarks/",
+              "source": "Redis docs",
+              "type": "docs",
+              "date": "current docs (checked 2026-12-22)",
+              "visual": "diagram",
+              "about": "How to use `redis-benchmark`, also with `-P` for pipelines, and why many benchmarks mislead. Some numbers and machines on the page are old. It does not measure your network, so also test from your application server.",
+              "covers": [
+                "Performance"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r3.2.q.what-is",
+          "q": "What is pipelining, and why is it faster?",
+          "a": "The client sends many commands without a wait for each reply, and then reads all replies. It pays about one round trip for the batch and not one for each command. The server also reads many commands with one system call and writes many replies with one. Thus the server needs less CPU time for each command. The commands themselves do not run faster."
+        },
+        {
+          "id": "r3.2.q.atomic",
+          "q": "Is a pipeline atomic?",
+          "a": "No. The server reads and runs the commands in parts, and commands of other clients can run between them. If the connection breaks, the server can run only a part of the batch. An error in one command does not cancel the others. For isolation, put the commands in `MULTI` and `EXEC`. In redis-py, `pipeline()` does this by default, so many people think that all pipelines are atomic."
+        },
+        {
+          "id": "r3.2.q.mget-or-pipeline",
+          "q": "When do you use `MGET`, and when do you use a pipeline of `GET` commands?",
+          "a": "Both need one round trip on one server. `MGET` is one command, so it is atomic and has less protocol work. It returns nil for a key that is not a string, and a `GET` returns an error. In Redis Cluster, `MGET` needs all keys in one hash slot. A pipeline of `GET` commands works for any keys, because a cluster client splits it by node."
+        },
+        {
+          "id": "r3.2.q.huge-batch",
+          "q": "What goes wrong if you send one million commands in one pipeline?",
+          "a": "The client keeps one million commands in memory before it sends them, and then one million replies. The server keeps all replies that the client has not read, and the default has no limit for normal clients. If the replies are large, this can use gigabytes. With a `maxmemory` limit, it can also cause evictions or refused writes. A timeout near the end can cause a retry of the full batch. Use batches of about 1000 to 10,000 commands, and read the replies after each batch."
+        },
+        {
+          "id": "r3.2.q.dependent",
+          "q": "Why can you not use a pipeline for \"read the stock, and then decrease it if it is more than 0\"?",
+          "a": "The second step depends on the reply of the first step, and the client reads replies only after it sent the batch. If you send `GET` and `DECR` together, `DECR` runs also when the stock is 0. Other clients can also change the value between the two commands. Use a Lua script that checks and writes on the server. A second option is `WATCH` with a transaction and a retry."
+        },
+        {
+          "id": "r3.2.q.pipeline-timeout",
+          "q": "What goes wrong if a redis-py pipeline with `INCR` commands gets a timeout?",
+          "a": "The client does not know if the server ran the batch. The default policy of `redis.Redis(...)` sends the full batch again, also when it is a transaction. If the first batch did run, each counter goes up twice, and your code sees no error. Turn off retries for such batches, or make the writes safe to repeat. For example, store a request ID in the same transaction and check it first."
+        },
+        {
+          "id": "r3.2.q.cluster",
+          "q": "How does a pipeline work in Redis Cluster?",
+          "a": "One connection goes to one node, and each node serves only its own hash slots. The cluster client calculates the slot of each key and groups the commands by node. Then it sends one batch to each node and puts the replies back in your order. If a slot moves during this time, some commands get a `MOVED` reply, and the client sends them to the new node. There is no atomicity over nodes, and one slow node delays the full result."
+        },
+        {
+          "id": "r3.2.q.local-gain",
+          "q": "Why does pipelining also help when the client and Redis run on the same machine?",
+          "a": "The network time is almost zero there, but the system calls stay. Without a pipeline, each command needs a read and a write on both sides. The operating system must also wake the two processes for each step. A pipeline spreads this cost over many commands. You can see it with `redis-benchmark -P 1` and `redis-benchmark -P 16` on one machine."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r3.2.pr.measure",
+          "task": "Write 10,000 keys with `SET` in three ways: a loop, a pipeline with `transaction=False`, and one `MSET`. Measure the time of each way.",
+          "check": "The loop is the slowest. In one Docker test, the times were 3.4, 0.13 and 0.04 seconds. Your times are different, but the order is the same."
+        },
+        {
+          "id": "r3.2.pr.benchmark",
+          "task": "Run `redis-benchmark -q -n 200000 -t set,get -P 1`. Then run it with `-n 1000000 -P 16`.",
+          "check": "The requests per second increase by a large factor. In one Docker test, `SET` went from about 42,000 to about 548,000."
+        },
+        {
+          "id": "r3.2.pr.errors",
+          "task": "On an empty test server, set the key `s` to `text`. Send `SET n 1`, `INCR s` and `INCR n` in one pipeline with `transaction=False`. Call `execute(raise_on_error=False)`. Repeat with the default `execute()`.",
+          "check": "The first call returns a list with `True`, a `ResponseError` and `2`. The second call raises `ResponseError` and names command 2. In both cases, `GET n` returns 2, because the last command ran."
+        },
+        {
+          "id": "r3.2.pr.multi-hidden",
+          "task": "Run `CONFIG RESETSTAT`. Send `SET a 1` and `GET a` with `r.pipeline()`. Read `INFO commandstats`. Repeat with `r.pipeline(transaction=False)`.",
+          "check": "The first result has lines for `multi` and `exec`. The second result does not have them."
+        },
+        {
+          "id": "r3.2.pr.mass",
+          "task": "In the Redis container, run `redis-cli FLUSHALL`. Then run `seq 1 100000 | awk '{print \"SET key:\" $1 \" \" $1}' | redis-cli --pipe`.",
+          "check": "The last line is `errors: 0, replies: 100000`. `redis-cli DBSIZE` returns 100000."
+        }
+      ]
+    },
+    {
+      "id": "r3.3",
+      "title": "Transactions",
+      "before": [
+        "r3.2"
+      ],
+      "plain": "A Redis transaction is like an order form for a kitchen. You write all steps on it, and the kitchen does them with no other order in the middle. If one step fails, the kitchen still does the other steps and undoes nothing.",
+      "subtopics": [
+        {
+          "id": "r3.3.sub.commands",
+          "label": "MULTI, EXEC and DISCARD",
+          "details": "A **transaction** is a group of commands that Redis runs as one step.\n\n- `MULTI` opens the transaction and returns `OK`.\n- Each command after it returns `QUEUED`. Redis checks it and puts it in a queue, but does not run it.\n- `EXEC` runs the queue and returns an array with one reply for each command.\n- `DISCARD` empties the queue and closes the transaction.\n\nYou get the values only after `EXEC`. Thus a `GET` inside the transaction cannot help you to decide about the next command. If the connection breaks before `EXEC`, Redis runs nothing."
+        },
+        {
+          "id": "r3.3.sub.isolation",
+          "label": "Isolation",
+          "details": "**Isolation** means that other clients do not see or change the data in the middle of your work. Redis runs commands on one main thread, and `EXEC` runs its queue without a break. Other clients see the state before the transaction or after it.\n\nBetween `MULTI` and `EXEC`, Redis serves other clients as usual. They can change the keys that you plan to write.\n\nA long queue blocks all other clients while `EXEC` runs. Blocking commands do not block inside a transaction: `BLPOP` on an empty list returns nil at once."
+        },
+        {
+          "id": "r3.3.sub.errors",
+          "label": "Errors before and during EXEC",
+          "details": "There are two kinds of error, and they have different results:\n\n- **Before `EXEC`:** Redis rejects a command when you send it. Examples are a wrong number of arguments, an unknown command, or no free memory for a write. `EXEC` then returns `EXECABORT`, and **no** command runs.\n- **During `EXEC`:** the command is correct, but it does not fit the data. An example is `LPUSH` on a string. That position of the reply array has an error, and **all other commands run**.\n\nBefore Redis 2.6.5, `EXEC` also ran the good commands after an error of the first kind. Some old texts still describe this."
+        },
+        {
+          "id": "r3.3.sub.no-rollback",
+          "label": "No rollback, and ACID",
+          "details": "A **rollback** undoes the earlier steps of a transaction after a failure. Redis has none. The docs give the reason: a rollback would make Redis more complex and slower. Most errors during `EXEC` are errors in the program, such as a wrong type.\n\n**ACID** is the set of promises of a relational database:\n\n- **Atomicity:** Redis runs the full queue or nothing, but a failed command does not cancel the others.\n- **Consistency:** Redis has no foreign keys and no check constraints. Your code must protect the rules.\n- **Isolation:** strong, because nothing runs in the middle of `EXEC`.\n- **Durability:** depends on the persistence settings. See the concern below."
+        },
+        {
+          "id": "r3.3.sub.watch",
+          "label": "WATCH and the retry loop",
+          "details": "`WATCH` solves the read, change and write problem. It is **optimistic locking**: nobody waits, but Redis detects a conflict.\n\n1. `WATCH key`, then read the key.\n2. Calculate the new value in your code.\n3. `MULTI`, the writes, `EXEC`.\n4. If `EXEC` returns nil, another client changed the key. Start again from step 1.\n\nIn redis-py, nil becomes a `WatchError`. After `pipe.watch()`, the pipeline runs commands at once, until you call `pipe.multi()`. `r.transaction(func, *keys)` contains the loop, but it retries without a limit. Set your own limit, and add a short random wait."
+        },
+        {
+          "id": "r3.3.sub.watch-triggers",
+          "label": "What stops a watched transaction",
+          "details": "A watch looks at writes, not at values. These events between `WATCH` and `EXEC` stop the transaction:\n\n- a write to the key, also a `SET` with the same value, and also from your own connection before `MULTI`\n- the expiry of the key (from Redis 6.0.9; earlier versions ignored it)\n- an eviction of the key, or `FLUSHALL` when the key exists\n\nYou can only watch full keys. A change of one hash field stops a transaction that needs another field.\n\n`EXEC` and `DISCARD` remove all watches, also after a conflict. `UNWATCH` removes them when you decide not to write. A lost connection also removes them, so the client must then report a conflict."
+        },
+        {
+          "id": "r3.3.sub.cluster",
+          "label": "Transactions in Redis Cluster",
+          "details": "In Redis Cluster, all keys of a transaction must be in one hash slot, and so must all keys of one `WATCH`. If they are not, you get `CROSSSLOT`, or `MOVED` for a key on another node.\n\nA **hash tag** puts keys in the same slot. Redis uses only the part in braces to calculate the slot, so `{user:7}:cart` and `{user:7}:stock` are together.\n\nDo not use one tag for all keys, because then one node gets all the work. Redis Cluster has no transaction over two slots. Phase 5 explains slots in detail."
+        },
+        {
+          "id": "r3.3.sub.alternatives",
+          "label": "Transaction, script or one command",
+          "details": "Look for the smallest tool that does the job:\n\n- **One command:** `INCR`, `SET ... NX`, `HINCRBY` or `LMOVE` are atomic without a transaction.\n- **A conditional command:** `SET key new IFEQ old` and `DELEX` (Redis 8.4) replace `WATCH` for one string. Topic R2.1 explains them.\n- **`MULTI`/`EXEC`:** a fixed list of writes on one or more keys.\n- **`WATCH`:** your application must calculate the new value, and conflicts are rare.\n- **Lua script or function:** read, decide and write on the server with no retry. Topic R3.4 explains both."
+        },
+        {
+          "id": "r3.3.sub.durability",
+          "label": "Persistence and durability",
+          "details": "`EXEC` returns when the changes are in memory. By default, Redis has no **append-only file** (AOF, a log of all writes), so a crash can lose the last transactions.\n\nWith `appendonly yes`, Redis writes a transaction with more than one write as one block between `MULTI` and `EXEC`. If a crash cuts this block, Redis with default settings runs none of it at the next start.\n\nA cut in the middle of a command needs care. Redis 8.12.2 then removes only that command, and the `MULTI` stays in the file. In a test, the second start dropped all writes made after the first one. If the log shows `Truncating the AOF`, run `BGREWRITEAOF` immediately. In the same test, this kept the later writes.\n\nA complete block in the AOF does not mean that the transaction is safe on the disk. With the default `appendfsync everysec`, you can lose about one second of writes."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r3.3.link.transactions-docs",
+            "title": "Transactions",
+            "url": "https://redis.io/docs/latest/develop/using-commands/transactions/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The main page: all commands, the two kinds of error, no rollback, `WATCH` and the note about expired keys. It says that a server with a cut AOF exits with an error. In 8.12.2, this is only true with `aof-load-truncated no`; the default starts and does not run the cut transaction. It has no diagrams.",
+            "covers": [
+              "MULTI, EXEC and DISCARD",
+              "Isolation",
+              "Errors before and during EXEC",
+              "No rollback, and ACID",
+              "WATCH and the retry loop",
+              "What stops a watched transaction",
+              "Transaction, script or one command",
+              "Persistence and durability"
+            ]
+          },
+          {
+            "id": "r3.3.link.ie-video",
+            "title": "Pipelining, MULTI and Lua — Why One Command at a Time Is Not Enough",
+            "url": "https://www.youtube.com/watch?v=-QnOYJPWIbg",
+            "source": "Internal Engineering (YouTube)",
+            "type": "video",
+            "date": "2026-09-06",
+            "visual": "video",
+            "about": "From minute 4:34, the chapters are `MULTI`, no rollback, the lost update, `WATCH` and the cost of retries. The course author checked the description and the chapter list, but not the video itself.",
+            "covers": [
+              "Isolation",
+              "No rollback, and ACID",
+              "WATCH and the retry loop"
+            ]
+          },
+          {
+            "id": "r3.3.link.redis-py-transpipe",
+            "title": "Pipelines and transactions (redis-py)",
+            "url": "https://redis.io/docs/latest/develop/clients/redis-py/transpipe/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The `WATCH` loop in Python with `WatchError`, and the short form `r.transaction()`. Both examples retry without a limit. It does not cover command errors during `EXEC`.",
+            "covers": [
+              "WATCH and the retry loop",
+              "MULTI, EXEC and DISCARD"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r3.3.link.duthaho-atomicity",
+            "title": "Redis deep dive: Atomicity in depth",
+            "url": "https://duthaho.substack.com/p/redis-deep-dive-atomicity-in-depth",
+            "source": "duthaho (Substack)",
+            "type": "article",
+            "date": "2026-10-31",
+            "visual": "",
+            "about": "One example, the last item in stock, with a pipeline, `WATCH` and Lua. It explains well why many conflicts make `WATCH` slow. It does not cover `SET ... IFEQ`, clusters or durability.",
+            "covers": [
+              "Transaction, script or one command",
+              "WATCH and the retry loop",
+              "No rollback, and ACID",
+              "Isolation"
+            ]
+          },
+          {
+            "id": "r3.3.link.oneuptime-watch",
+            "title": "How to Use WATCH in Redis for Optimistic Locking",
+            "url": "https://oneuptime.com/blog/post/2026-03-31-redis-watch-optimistic-locking/view",
+            "source": "OneUptime blog",
+            "type": "article",
+            "date": "2026-03-31",
+            "visual": "diagram",
+            "about": "A sequence diagram with two clients, a loop in Python, and the note that you cannot watch one hash field. It does not mention expiry, eviction or writes from the same connection.",
+            "covers": [
+              "WATCH and the retry loop",
+              "What stops a watched transaction"
+            ]
+          },
+          {
+            "id": "r3.3.link.set-cmd",
+            "title": "SET",
+            "url": "https://redis.io/docs/latest/commands/set/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "Read the options `IFEQ`, `IFNE`, `IFDEQ` and `IFDNE` and their replies. They do the check and the write in one command for one string. The page does not compare them with `WATCH`; the Transactions page does this in one paragraph.",
+            "covers": [
+              "Transaction, script or one command"
+            ]
+          },
+          {
+            "id": "r3.3.link.multi-key",
+            "title": "Multi-key operations",
+            "url": "https://redis.io/docs/latest/develop/using-commands/multi-key-operations/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "Tables that show which commands need one slot, also `WATCH` and transactions, with an example of hash tags. Several configurations are only for Redis Software. It says that pipelines need one slot, but a cluster client can split a pipeline by node. It shows no error output of a transaction.",
+            "covers": [
+              "Transactions in Redis Cluster"
+            ]
+          },
+          {
+            "id": "r3.3.link.eval-intro",
+            "title": "Scripting with Lua",
+            "url": "https://redis.io/docs/latest/develop/programmability/eval-intro/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "For this topic, read only the first part. It explains why a script is atomic and why it blocks all other clients. Topic R3.4 uses the rest of the page.",
+            "covers": [
+              "Transaction, script or one command"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r3.3.link.no-rollbacks",
+            "title": "You Don’t Need Transaction Rollbacks in Redis",
+            "url": "https://redis.io/blog/you-dont-need-transaction-rollbacks-in-redis/",
+            "source": "Redis blog",
+            "type": "article",
+            "date": "2020-05-04",
+            "visual": "",
+            "about": "A good discussion of why Redis has no rollback, with a comparison with SQL. It recommends Lua over `WATCH` in most cases. It is an opinion from the company, and it is older than functions and `SET ... IFEQ`.",
+            "covers": [
+              "No rollback, and ACID",
+              "Errors before and during EXEC",
+              "Isolation",
+              "Transaction, script or one command"
+            ]
+          },
+          {
+            "id": "r3.3.link.multi-c",
+            "title": "redis/src/multi.c (8.12.2)",
+            "url": "https://github.com/redis/redis/blob/8.12.2/src/multi.c",
+            "source": "Redis source on GitHub",
+            "type": "repo",
+            "date": "2026-12-08",
+            "visual": "",
+            "about": "Short and readable C code. Read `execCommand` for the two reasons to stop, and `touchWatchedKey` and `isWatchedKeyExpired` for the triggers. The cluster check is in `cluster.c`.",
+            "covers": [
+              "What stops a watched transaction",
+              "Errors before and during EXEC",
+              "WATCH and the retry loop",
+              "MULTI, EXEC and DISCARD"
+            ]
+          },
+          {
+            "id": "r3.3.link.node-watch-pr",
+            "title": "fix(client): invalidate WATCH when the connection is lost (node-redis #3506)",
+            "url": "https://github.com/redis/node-redis/pull/3506",
+            "source": "node-redis on GitHub",
+            "type": "repo",
+            "date": "2026-10-13",
+            "visual": "",
+            "about": "A real error in a client library. After a lost connection, a transaction ran without its watch and replaced the write of another client. It shows the test and the fix. Use it to understand why a watch belongs to one connection.",
+            "covers": [
+              "What stops a watched transaction"
+            ]
+          }
+        ],
+        "more": [
+          {
+            "id": "r3.3.link.postgres-transactions",
+            "title": "Transactions (PostgreSQL tutorial)",
+            "url": "https://www.postgresql.org/docs/current/tutorial-transactions.html",
+            "source": "PostgreSQL docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A short text about transactions in a relational database, with a bank example, `ROLLBACK` and savepoints. Read it if you do not know SQL transactions. It does not mention Redis.",
+            "covers": [
+              "No rollback, and ACID"
+            ]
+          },
+          {
+            "id": "r3.3.link.node-transpipe",
+            "title": "Pipelines and transactions (node-redis)",
+            "url": "https://redis.io/docs/latest/develop/clients/nodejs/transpipe/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The same ideas in JavaScript. It explains why a web server needs a pool for `WATCH`: requests on one shared connection disturb each other.",
+            "covers": [
+              "WATCH and the retry loop"
+            ]
+          }
+        ],
+        "notRecommended": [
+          {
+            "id": "r3.3.link.compilenrun",
+            "title": "Redis Transactions",
+            "url": "https://www.compilenrun.com/docs/middleware/redis/redis-operations/redis-transactions/",
+            "source": "Compile N Run",
+            "type": "tutorial",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "A tutorial with examples for all commands and one diagram.",
+            "covers": [
+              "MULTI, EXEC and DISCARD",
+              "Errors before and during EXEC",
+              "WATCH and the retry loop"
+            ],
+            "reason": "It shows that `EXEC` runs the good commands after an unknown command. From Redis 2.6.5, `EXEC` returns `EXECABORT` and runs nothing. A test with 8.12.2 confirms this."
+          }
+        ]
+      },
+      "blogs": [],
+      "choose": {
+        "when": [
+          {
+            "text": "You must write several keys together, such as a new order and the list of orders.",
+            "why": "Other clients never see only one of the two changes."
+          },
+          {
+            "text": "You know all commands before you start.",
+            "why": "The queue cannot change later, so no step needs the reply of another step."
+          },
+          {
+            "text": "Your application must calculate the new value, and conflicts are rare.",
+            "why": "`WATCH` protects the calculation, and most attempts succeed at the first try."
+          },
+          {
+            "text": "You want to change the value and its TTL together, and no single command does it.",
+            "why": "Without a transaction, a crash between two commands can leave a key without a TTL."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "Many clients change the same key at the same time.",
+            "why": "Most `WATCH` attempts fail and retry. In a local test with 4 threads, 2000 updates had 3744 conflicts and took 5.0 seconds. A Lua script took 0.7 seconds."
+          },
+          {
+            "text": "The next step depends on a value in Redis.",
+            "why": "Inside `MULTI`, a read returns only `QUEUED`. A script can read and decide."
+          },
+          {
+            "text": "You need a rollback or rules between tables.",
+            "why": "Redis cannot undo a command. Keep this data in a relational database."
+          },
+          {
+            "text": "The keys are in different slots of a cluster.",
+            "why": "Redis Cluster rejects the transaction. Change the key design, or accept separate steps."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "One atomic command, such as `INCR` or `SET ... NX`",
+            "chooseWhen": "One command can do the full change.",
+            "avoidWhen": "You must change two keys that no single command covers."
+          },
+          {
+            "option": "`SET ... IFEQ`, `DELEX` (Redis 8.4)",
+            "chooseWhen": "Check and write one string with no retry state on the connection.",
+            "avoidWhen": "The value is not a string, or the server is older than 8.4."
+          },
+          {
+            "option": "`MULTI`/`EXEC`",
+            "chooseWhen": "A fixed list of writes.",
+            "avoidWhen": "You must read first and decide."
+          },
+          {
+            "option": "`WATCH` with `MULTI`/`EXEC`",
+            "chooseWhen": "Logic that stays in the application, with few conflicts.",
+            "avoidWhen": "The key is hot, or many threads share one connection."
+          },
+          {
+            "option": "Lua script or function",
+            "chooseWhen": "Read, decide and write on the server, also with many conflicts.",
+            "avoidWhen": "The logic is slow or needs another system. A script blocks all clients."
+          },
+          {
+            "option": "A relational database transaction",
+            "chooseWhen": "You need a rollback, constraints and durable commits.",
+            "avoidWhen": "You need very low latency, and you can build the data again."
+          }
+        ]
+      },
+      "concerns": [
+        {
+          "id": "r3.3.con.durability",
+          "label": "Persistence and durability",
+          "terms": [
+            {
+              "term": "AOF",
+              "text": "The append-only file: a log of all write commands that Redis runs again at the next start."
+            },
+            {
+              "term": "appendfsync",
+              "text": "The setting for how often Redis forces the log to the disk: `always`, `everysec` (the default) or `no`."
+            },
+            {
+              "term": "fsync",
+              "text": "A request to the operating system to write its buffers to the disk."
+            },
+            {
+              "term": "RDB snapshot",
+              "text": "A copy of all data at one moment. Writes after the snapshot are not in it."
+            },
+            {
+              "term": "aof-load-truncated",
+              "text": "If `yes` (the default), Redis starts with a cut AOF and ignores the incomplete end."
+            },
+            {
+              "term": "WAITAOF",
+              "text": "A command (Redis 7.2) that waits until earlier writes of the connection are on the disk."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r3.3.bp.aof-for-data",
+              "text": "Turn on the AOF if a lost transaction is a problem for the business.",
+              "why": "Without it, a crash loses all writes after the last RDB snapshot, also transactions with an `OK` reply.",
+              "whyNot": "A cache that you can build again does not need it. The AOF costs disk writes and time at the start."
+            },
+            {
+              "id": "r3.3.bp.group-writes",
+              "text": "Put writes that belong together in one transaction or one script.",
+              "why": "The AOF then contains all of them or none. A crash between separate commands can leave only the first write.",
+              "whyNot": "Do not put unrelated writes together. A long `EXEC` blocks other clients."
+            },
+            {
+              "id": "r3.3.bp.waitaof-after",
+              "text": "For a few important writes, send `WAITAOF 1 0 <timeout>` after `EXEC`, on the same connection.",
+              "why": "`EXEC` replies before the disk write with `appendfsync everysec`. `WAITAOF` tells you when the data is on the local disk.",
+              "whyNot": "It adds waiting time to each call, and it needs the AOF. If all writes are important, use `appendfsync always` or another database."
+            },
+            {
+              "id": "r3.3.bp.idempotent-exec",
+              "text": "Make the transaction safe to repeat, for example with a request ID that it stores.",
+              "why": "If the connection breaks after `EXEC`, the client does not know the result. A retry can then apply the change twice.",
+              "whyNot": "If the transaction only sets fixed values, a repeat gives the same result, and you need no ID."
+            }
+          ],
+          "links": [
+            {
+              "id": "r3.3.link.persistence-docs",
+              "title": "Redis persistence",
+              "url": "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/",
+              "source": "Redis docs",
+              "type": "docs",
+              "date": "current docs (checked 2026-12-22)",
+              "visual": "",
+              "about": "The reference for RDB and AOF, the `appendfsync` options and a cut AOF file. It does not describe the `MULTI` block in the file. Phase 5 uses this page in full.",
+              "covers": [
+                "Persistence and durability"
+              ]
+            },
+            {
+              "id": "r3.3.link.aof-c",
+              "title": "redis/src/aof.c (8.12.2)",
+              "url": "https://github.com/redis/redis/blob/8.12.2/src/aof.c",
+              "source": "Redis source on GitHub",
+              "type": "repo",
+              "date": "2026-12-08",
+              "visual": "",
+              "about": "Search for `valid_before_multi`. It shows that Redis goes back to the position before `MULTI` if the file ends between two commands of a transaction. A cut in the middle of a command goes directly to the label `uxeof`, and the `MULTI` stays in the file. It is C code for one detail; you do not need the rest of the file.",
+              "covers": [
+                "Persistence and durability"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r3.3.q.guarantees",
+          "q": "What does a Redis transaction guarantee, and what does it not guarantee?",
+          "a": "It guarantees that the commands run in order, with no command of another client between them. It also guarantees that nothing runs if the connection breaks before `EXEC`. It does not undo the other commands if one command fails. It does not protect values that you read before `MULTI`; you need `WATCH` for this. It also does not promise that the data is on the disk after `EXEC`."
+        },
+        {
+          "id": "r3.3.q.two-errors",
+          "q": "A transaction has a wrong command. When does Redis run the other commands?",
+          "a": "It depends on the time of the error. If Redis rejects the command when you send it, for example for a wrong number of arguments, `EXEC` returns `EXECABORT`. Then no command runs. If the command fails only during `EXEC`, for example `LPUSH` on a string, all other commands run. The reply array has the error in one position. Thus the client must check each reply, not only the reply of `EXEC`."
+        },
+        {
+          "id": "r3.3.q.why-no-rollback",
+          "q": "Why does Redis have no rollback?",
+          "a": "The docs say that a rollback would have a large effect on the simplicity and the speed of Redis. The server would need the old state of each key that the transaction changes. Redis also finds many errors before `EXEC`, and then it runs nothing. The errors that remain are usually program errors, such as a wrong type, and tests must find them. A failed `WATCH` needs no rollback, because no command ran."
+        },
+        {
+          "id": "r3.3.q.watch-flow",
+          "q": "How do you increase a balance safely if Redis had no `INCRBY`?",
+          "a": "Send `WATCH balance`, then `GET balance`, and calculate the new value. Send `MULTI`, `SET balance <new>` and `EXEC`. If another client changed the key after `WATCH`, `EXEC` returns nil and writes nothing. Then start again from `WATCH`, because the value and the watch are old. Limit the number of attempts, and add a short random wait. In Redis 8.4 or later, `SET balance <new> IFEQ <old>` does the check in one command."
+        },
+        {
+          "id": "r3.3.q.get-in-multi",
+          "q": "What goes wrong if you put `GET` and the decision inside `MULTI`?",
+          "a": "After `MULTI`, `GET` returns `QUEUED` and not the value. The application gets the value only in the reply of `EXEC`, and then all writes have already run. A check such as \"if the balance is high enough\" thus has no data. Read the value between `WATCH` and `MULTI`, or use a Lua script. In redis-py, the same error looks different: the call returns the pipeline object."
+        },
+        {
+          "id": "r3.3.q.shared-connection",
+          "q": "What goes wrong if two requests share one connection and both use `WATCH` or `MULTI`?",
+          "a": "The watch list and the queue belong to the connection, not to the request. A command of request B can go into the transaction of request A. An `EXEC` of request A also removes the watches of request B, so request B loses its protection. Take one connection from a pool for the full sequence, from `WATCH` to `EXEC`. In redis-py, the pipeline object does this; do not share it between threads."
+        },
+        {
+          "id": "r3.3.q.expired-key",
+          "q": "A watched key expires before `EXEC`. What happens?",
+          "a": "From Redis 6.0.9, the transaction stops and `EXEC` returns nil. Earlier versions ignored the expiry and ran the transaction. If the key was already expired at the time of `WATCH`, its deletion does not count as a change. An eviction because of `maxmemory` also stops the transaction. Thus a retry loop on a key with a very short TTL can fail often."
+        },
+        {
+          "id": "r3.3.q.watch-hot-key",
+          "q": "What goes wrong if hundreds of clients use `WATCH` on one popular key?",
+          "a": "In each round, usually one client succeeds and all others get nil and try again. The retries need several round trips each, so the load grows while the useful work stays the same. Some clients can fail many times. Use one atomic command if possible, for example `DECRBY`. If you need a check, use a Lua script. You can also split the key into several parts."
+        }
+      ],
+      "explainers": [
+        {
+          "id": "r3.3.exp.watch-race",
+          "title": "Two clients and one WATCH",
+          "path": "explainers/watch-race.html",
+          "about": "A step-by-step diagram of a conflict: client B changes a key that client A watches, `EXEC` returns nil, and the second attempt succeeds. It shows the state inside Redis: the watch, the dirty mark and the queue. It also shows the same race without `WATCH`. It does not cover expired or evicted keys.",
+          "covers": [
+            "WATCH and the retry loop",
+            "MULTI, EXEC and DISCARD"
+          ]
+        }
+      ],
+      "practice": [
+        {
+          "id": "r3.3.pr.lost-update",
+          "task": "Set `n` to 0. Start 4 Python threads, each with its own client. Each thread runs `GET n` and `SET n <value + 1>` 500 times. Repeat with `WATCH`, `MULTI` and a retry after `WatchError`.",
+          "check": "Without `WATCH`, `n` is lower than 2000; one test gave 726. With `WATCH`, `n` is exactly 2000. Count the `WatchError` exceptions to see the number of conflicts."
+        },
+        {
+          "id": "r3.3.pr.two-errors",
+          "task": "In `redis-cli`, run `DEL a b c`, then `MULTI`, `SET a 1`, `LPUSH a x`, `SET b 1`, `EXEC`. Then run `MULTI`, `SET c 1`, `INCR a b c`, `EXEC`.",
+          "check": "The first `EXEC` returns `OK`, a `WRONGTYPE` error and `OK`, and `GET b` returns `\"1\"`. The second returns `EXECABORT Transaction discarded because of previous errors.`, and `EXISTS c` returns `(integer) 0`."
+        },
+        {
+          "id": "r3.3.pr.two-sessions",
+          "task": "Open two `redis-cli` sessions. In session 1, run `SET stock 5`, `WATCH stock`, `MULTI`, `SET stock 3`. In session 2, run `SET stock 5`. Then run `EXEC` in session 1.",
+          "check": "`EXEC` returns `(nil)`, although session 2 wrote the same value. A watch looks at writes, not at values. `GET stock` returns `\"5\"`."
+        },
+        {
+          "id": "r3.3.pr.expiry",
+          "task": "Run `SET e 1 PX 3000` and `WATCH e` in `redis-cli`. Wait 4 seconds. Run `MULTI`, `PING`, `EXEC`. Repeat, and send `UNWATCH` before `MULTI`.",
+          "check": "The first `EXEC` returns `(nil)`, because the key expired. After `UNWATCH`, `EXEC` returns an array with `PONG`."
+        },
+        {
+          "id": "r3.3.pr.aof-block",
+          "task": "Start a test server with `docker run -d --name tx redis:8.12.2 redis-server --appendonly yes`. Send `MULTI`, `SET a 1`, `SET b 2`, `EXEC`. Run `docker exec tx sh -c 'cat appendonlydir/*.incr.aof'`.",
+          "check": "The file shows `MULTI`, `SELECT 0`, the two `SET` commands and `EXEC` as one block. Remove the server with `docker rm -f tx`."
+        }
+      ]
+    },
+    {
+      "id": "r3.4",
+      "title": "Lua scripts and Redis Functions",
+      "before": [
+        "r3.3"
+      ],
+      "plain": "A script is like a recipe card that you hand to the cook. You do not call out each step and wait. Redis runs all steps of the card in one go, and no other order comes in between.",
+      "subtopics": [
+        {
+          "id": "r3.4.sub.eval",
+          "label": "EVAL, KEYS and ARGV",
+          "details": "A **script** is a small program in the Lua language that runs inside the Redis server. `EVAL` sends the text of the script, the number of keys, the key names and the other arguments:\n\n`EVAL \"return redis.call('INCRBY', KEYS[1], ARGV[1])\" 1 stock:tea 5`\n\n- `KEYS` is the Lua table of key names. `ARGV` is the table of all other arguments. Lua tables start at 1, not at 0.\n- Put data in `KEYS` and `ARGV`, and keep the script text constant.\n\n**Declare each key in `KEYS`.** In Redis Cluster, the declared keys tell the client and the server which node must run the script. All declared keys must be in one hash slot, or Redis returns `CROSSSLOT`. If a script uses an undeclared key, Redis can run it on the wrong node. It then fails with `Script attempted to access a non local key in a cluster node`."
+        },
+        {
+          "id": "r3.4.sub.cache",
+          "label": "Script cache",
+          "details": "Redis compiles each script once and keeps it in the **script cache**. The name of a script in the cache is the SHA1 hash of its text.\n\n- `SCRIPT LOAD` puts a script in the cache and returns the hash. `EVAL` also puts it there.\n- `EVALSHA <hash> 1 stock:tea 5` runs a cached script, so the client does not send the text again.\n- If the script is not in the cache, Redis returns the `NOSCRIPT` error. The client must then send the full text.\n\n**The cache is volatile.** A restart or `SCRIPT FLUSH` empties it, and each node has its own cache. From Redis 7.4, the server also removes old `EVAL` scripts: it keeps the 500 most recently used ones. Scripts that enter the cache through `SCRIPT LOAD` are not in this limit. In 8.12.2, a later `SCRIPT LOAD` does not protect a script that `EVAL` added first.\n\nIn redis-py, `register_script()` returns an object that you call like a function. It sends `EVALSHA`, and it loads the script again after `NOSCRIPT`."
+        },
+        {
+          "id": "r3.4.sub.atomic",
+          "label": "Atomic execution and errors",
+          "details": "Redis runs a script on its main thread, and no other client command runs in the middle. Thus a script can read a value, decide, and write, with no race between clients.\n\n**Atomic does not mean rollback.** If a script fails in the middle, the writes before the error stay.\n\n- `redis.call()` raises the error. The script stops, and the client gets the error.\n- `redis.pcall()` returns the error as a table with an `err` field. The script can then handle it and continue.\n\nTo prevent a half-finished change, check types and values first, and write last. A blocking command such as `BLPOP` does not wait in a script. It returns at once, as if its timeout ended."
+        },
+        {
+          "id": "r3.4.sub.types",
+          "label": "Type conversion",
+          "details": "Redis converts values between its reply types and the Lua types. The rules cause some surprises in the default RESP2 mode:\n\n- A Lua number becomes an integer, and Redis cuts off the decimal part. `return 3.99` gives `3`. Return `tostring(3.99)` to keep the decimals.\n- An array stops at the first `nil`. `return {1, nil, 3}` gives only `1`.\n- Named fields disappear. `return {a=1}` gives an empty array. Use `cjson.encode()` to return an object.\n- `true` becomes `1`, and `false` becomes a null reply. A missing key arrives in Lua as `false`, not as `nil`.\n- `ARGV` values are strings. Use `tonumber()` before you compare numbers.\n\nLua 5.1 numbers are floating-point, so integers above 2^53 can lose precision."
+        },
+        {
+          "id": "r3.4.sub.long",
+          "label": "Long scripts",
+          "details": "While a script runs, all other clients wait. There is no automatic stop.\n\nAfter `busy-reply-threshold` (default 5000 milliseconds, old name `lua-time-limit`), Redis starts to answer other clients again. Most commands then get a `BUSY` error, and the script continues.\n\n- `SCRIPT KILL` stops an `EVAL` script. `FUNCTION KILL` stops a function.\n- Both work only if the script did not start a write command. After a write, Redis returns `UNKILLABLE`, because a stop would leave a half-finished change.\n- Then you can only wait, or run `SHUTDOWN NOSAVE`. This stops the server without a new snapshot, so you can lose recent writes.\n\nLimit the work in each script. For example, process 100 elements in each call, not a complete collection."
+        },
+        {
+          "id": "r3.4.sub.flags",
+          "label": "Flags and read-only variants",
+          "details": "**Flags** tell Redis how a script behaves (from 7.0). Write them in the first line: `#!lua flags=no-writes`. Redis can then refuse a script before it starts.\n\n- `no-writes`: the script only reads. It can run on a read-only replica and above the memory limit.\n- `allow-oom`: the script can run when memory use is above `maxmemory`.\n- `allow-stale`: the script can start on a replica that lost its primary, if `replica-serve-stale-data` is `no`. Commands that read data, such as `GET`, still fail.\n- `no-cluster`: the script refuses to run in Redis Cluster.\n- `allow-cross-slot-keys`: the script can use undeclared keys from several slots of the same node. The keys in `KEYS` must still share one slot.\n\nA first line of only `#!lua` also changes the defaults. For example, in Redis Cluster the script can no longer use keys from different slots. A read-only replica refuses it without `no-writes`.\n\n`EVAL_RO`, `EVALSHA_RO` and `FCALL_RO` refuse all write commands. Use them to send read scripts to replicas. In read-only scripts, Redis also refuses `PUBLISH`, `SPUBLISH` and `PFCOUNT`."
+        },
+        {
+          "id": "r3.4.sub.replication",
+          "label": "Effects replication",
+          "details": "Redis does not send the script to its replicas. It sends only the write commands that the script ran. This is **effects replication**. The append-only file (AOF) gets the same commands. If there are several writes, Redis puts them between `MULTI` and `EXEC`.\n\n- A script can thus use `TIME` or random values and then write. The replicas get the final values.\n- A slow calculation runs only once, on the primary.\n- A script that runs 10000 write commands sends 10000 commands to each replica.\n\nEffects replication is the default from Redis 5.0. Redis 7.0 removed the old mode, which sent the script text. Older articles still say that scripts must be deterministic."
+        },
+        {
+          "id": "r3.4.sub.functions",
+          "label": "Redis Functions",
+          "details": "**Redis Functions** (from 7.0) are named Lua functions that Redis stores with the data. A **library** is one file with one or more functions:\n\n`#!lua name=shop`\n`redis.register_function('stock_add', function(keys, args) return redis.call('INCRBY', keys[1], args[1]) end)`\n\n- `FUNCTION LOAD` adds a library. `FUNCTION LOAD REPLACE` changes the complete library in one step.\n- `FCALL stock_add 1 stock:tea 5` calls a function. There is no hash and no `NOSCRIPT` error.\n- RDB files, the AOF and replicas contain the libraries. If persistence is off, a restart loses them.\n- In Redis Cluster, load the library on each primary yourself.\n- `FUNCTION DUMP` returns all libraries as binary data. `FUNCTION RESTORE` loads them on another server.\n\n`FLUSHALL` does not delete functions, but `FUNCTION FLUSH` does. A script cannot call another script, but functions in one library can share local code."
+        },
+        {
+          "id": "r3.4.sub.security",
+          "label": "Security",
+          "details": "Scripts run in a **sandbox**: a limited Lua environment without access to files, the network or other programs. A script cannot create global variables. The `os` library has only `os.clock()`.\n\nThe sandbox is not a complete protection. CVE-2025-49844 let a logged-in user break out of it with a special script, in all versions with Lua. The first fixed versions are 6.2.20, 7.2.11, 7.4.6, 8.0.4 and 8.2.2.\n\nA script has only the permissions of the user that calls it. Redis checks the ACL (access control list) for each command in the script. The concern below gives the rules for safe scripts.\n\nRedis 8.12.2 still uses Lua 5.1. The limits in this topic, 5000 milliseconds and 500 scripts, are the same as in 7.4."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r3.4.link.eval-intro",
+            "title": "Scripting with Lua",
+            "url": "https://redis.io/docs/latest/develop/programmability/eval-intro/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The main page for `EVAL` scripts. It covers `KEYS` and `ARGV`, the script cache, `NOSCRIPT`, effects replication and flags. It still says that only `SCRIPT FLUSH` empties the cache. The source removes old `EVAL` scripts since 7.4. It has no diagram.",
+            "covers": [
+              "EVAL, KEYS and ARGV",
+              "Script cache",
+              "Atomic execution and errors",
+              "Flags and read-only variants",
+              "Effects replication"
+            ]
+          },
+          {
+            "id": "r3.4.link.freecodecamp",
+            "title": "A quick guide to Redis Lua scripting",
+            "url": "https://www.freecodecamp.org/news/a-quick-guide-to-redis-lua-scripting/",
+            "source": "freeCodeCamp (Andrei Chernikov)",
+            "type": "tutorial",
+            "date": "2019-09-25",
+            "visual": "",
+            "about": "A short start for readers who do not know Lua. It shows `EVAL` with one key, a script that joins a sorted set with a hash, and `EVALSHA`. The text uses curly quotes, so type the commands yourself. It says that a script stops after 5 seconds, which is wrong: Redis does not stop it. It does not cover errors, Cluster or Functions.",
+            "covers": [
+              "EVAL, KEYS and ARGV",
+              "Script cache"
+            ]
+          },
+          {
+            "id": "r3.4.link.video",
+            "title": "Lua Scripting - Redis for Developers",
+            "url": "https://www.youtube.com/watch?v=k32aKmZMjNQ",
+            "source": "The Software Mentor (YouTube)",
+            "type": "video",
+            "date": "2026-06-25",
+            "visual": "video",
+            "about": "An 85-second summary of `EVAL`, `KEYS` and why scripts must be short. The course author checked the description and the chapter list, but not the full video. It does not list `EVALSHA` or Functions.",
+            "covers": [
+              "EVAL, KEYS and ARGV",
+              "Atomic execution and errors"
+            ]
+          },
+          {
+            "id": "r3.4.link.functions-tutorial",
+            "title": "Getting started with Redis Functions",
+            "url": "https://redis.io/tutorials/create/redis-functions/",
+            "source": "Redis tutorials (Elena Kolevska)",
+            "type": "tutorial",
+            "date": "2026-02-25",
+            "visual": "",
+            "about": "A short comparison table of `EVAL` scripts and Functions, and a first library that adds timestamps to a hash. It does not cover flags or Redis Cluster.",
+            "covers": [
+              "Redis Functions"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r3.4.link.functions-intro",
+            "title": "Redis functions",
+            "url": "https://redis.io/docs/latest/develop/programmability/functions-intro/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The full guide to libraries: load, call, replace, share code, flags, and the manual load in Redis Cluster. It starts with the problems of `EVAL` scripts. It does not mention `FUNCTION DUMP`; the command page covers it.",
+            "covers": [
+              "Redis Functions",
+              "Flags and read-only variants"
+            ]
+          },
+          {
+            "id": "r3.4.link.programmability",
+            "title": "Redis programmability",
+            "url": "https://redis.io/docs/latest/develop/programmability/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "An overview of scripts and Functions. Read the parts on read-only scripts, the sandbox and the maximum execution time. It explains `BUSY`, the kill commands and `SHUTDOWN NOSAVE`. It has no code examples.",
+            "covers": [
+              "Atomic execution and errors",
+              "Long scripts",
+              "Flags and read-only variants",
+              "Security"
+            ]
+          },
+          {
+            "id": "r3.4.link.redis-py",
+            "title": "Lua Scripting in default connections",
+            "url": "https://redis.readthedocs.io/en/stable/lua_scripting.html",
+            "source": "redis-py docs (8.2.1)",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "It shows `register_script()`, scripts in a pipeline, and the limits in cluster mode. In a cluster pipeline, your code must handle `NOSCRIPT` itself. It does not cover Functions.",
+            "covers": [
+              "Script cache"
+            ]
+          },
+          {
+            "id": "r3.4.link.bulletproof",
+            "title": "Bullet-Proofing Lua Scripts in RedisPy",
+            "url": "https://redis.io/blog/bullet-proofing-lua-scripts-in-redispy/",
+            "source": "Redis blog",
+            "type": "article",
+            "date": "2020-02-19",
+            "visual": "",
+            "about": "It uses `MONITOR` output to show what redis-py sends, and how a script can disappear between the check and the transaction. It is from 2020, so it does not cover Functions or the limit of 500 scripts.",
+            "covers": [
+              "Script cache"
+            ]
+          },
+          {
+            "id": "r3.4.link.github-limiter",
+            "title": "How we scaled the GitHub API with a sharded, replicated rate limiter in Redis",
+            "url": "https://blog.github.com/engineering/infrastructure/how-we-scaled-github-api-sharded-replicated-rate-limiter-redis/",
+            "source": "GitHub Engineering",
+            "type": "article",
+            "date": "2021-04-05",
+            "visual": "",
+            "about": "Two complete production scripts and the bugs that the team found with TTLs and replicas. It gives no measured result, so it is not in the blog section. The scripts build a second key name from `KEYS[1]`, which breaks the key rule for Redis Cluster.",
+            "covers": [
+              "EVAL, KEYS and ARGV",
+              "Atomic execution and errors"
+            ]
+          },
+          {
+            "id": "r3.4.link.function-dump",
+            "title": "FUNCTION DUMP",
+            "url": "https://redis.io/docs/latest/commands/function-dump/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A short reference with one example: dump the libraries, delete them, and restore them. The `FUNCTION RESTORE` page explains the options `APPEND`, `FLUSH` and `REPLACE`.",
+            "covers": [
+              "Redis Functions"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r3.4.link.lua-api",
+            "title": "Redis Lua API reference",
+            "url": "https://redis.io/docs/latest/develop/programmability/lua-api/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "All `redis.*` functions, the script flags, the type conversion tables for RESP2 and RESP3, and the libraries such as `cjson`. It is a reference, not a tutorial.",
+            "covers": [
+              "Atomic execution and errors",
+              "Type conversion",
+              "Flags and read-only variants",
+              "Security"
+            ]
+          },
+          {
+            "id": "r3.4.link.eval-c",
+            "title": "redis/src/eval.c (8.12.2)",
+            "url": "https://github.com/redis/redis/blob/8.12.2/src/eval.c",
+            "source": "Redis source on GitHub",
+            "type": "repo",
+            "date": "2026-12-08",
+            "visual": "",
+            "about": "The code of `EVAL` and the script cache. Read the comment above `LRU_LIST_LENGTH` for the limit of 500 scripts. The kill rules and flag checks are in `script.c`, not here.",
+            "covers": [
+              "Script cache"
+            ]
+          },
+          {
+            "id": "r3.4.link.script-c",
+            "title": "redis/src/script.c (8.12.2)",
+            "url": "https://github.com/redis/redis/blob/8.12.2/src/script.c",
+            "source": "Redis source on GitHub",
+            "type": "repo",
+            "date": "2026-12-08",
+            "visual": "",
+            "about": "The common code for scripts and Functions. Read `scriptPrepareForRun` for the flag checks, `scriptKill` for the `UNKILLABLE` rule and `scriptCall` for the ACL check. It needs some knowledge of C.",
+            "covers": [
+              "Long scripts",
+              "Flags and read-only variants",
+              "Security"
+            ]
+          },
+          {
+            "id": "r3.4.link.benchmark",
+            "title": "Redis Lua benchmark and overhead",
+            "url": "https://www.coreforge.com/blog/2022/02/redis-lua-benchmark/",
+            "source": "Coreforge (personal blog)",
+            "type": "article",
+            "date": "2022-02-21",
+            "visual": "",
+            "about": "A test with 25000 calls from Node.js to Redis on another EC2 server. `HSET` and then `EXPIRE` took 10.1 seconds with two round trips, and 5.4 seconds with one script. For one simple command, Lua added about 4%. It is one test, and it does not cover long scripts.",
+            "covers": [
+              "Atomic execution and errors"
+            ]
+          },
+          {
+            "id": "r3.4.link.debugging",
+            "title": "Debugging Lua scripts in Redis",
+            "url": "https://redis.io/docs/latest/develop/programmability/lua-debugging/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "How to step through a script with `redis-cli --ldb`. By default, the debugger works on a copy of the data. It does not support Functions. Use it only on a test server.",
+            "covers": [
+              "background"
+            ]
+          }
+        ],
+        "more": [],
+        "notRecommended": [
+          {
+            "id": "r3.4.link.johal",
+            "title": "Redis Lua Scripts: Atomic Operations and Script Caching for High-Performance",
+            "url": "https://johal.in/redis-lua-scripts-atomic-operations-and-script-caching-for-high-performance",
+            "source": "johal.in (personal blog)",
+            "type": "article",
+            "date": "2026-03-09",
+            "visual": "",
+            "about": "A guide to slow scripts with generic Python classes and a table of production results.",
+            "covers": [
+              "Script cache",
+              "Long scripts"
+            ],
+            "reason": "It says that Redis compiles a script again on each `EVALSHA` call. The source does not do this: `EVALSHA` runs only cached scripts. The Python code never calls Redis, and the results have no source."
+          }
+        ]
+      },
+      "blogs": [],
+      "choose": {
+        "when": [
+          {
+            "text": "You must read a value, decide, and write, with no other client in between.",
+            "why": "A script does this in one atomic step. A transaction with `WATCH` must try again when another client changes the key."
+          },
+          {
+            "text": "One operation needs several commands, and each result is the input of the next one.",
+            "why": "The script needs one round trip. A pipeline cannot use a result before the full batch ends."
+          },
+          {
+            "text": "Several applications need the same logic: use Redis Functions.",
+            "why": "The library is on the server under one name, so the applications do not each keep a copy of the script."
+          },
+          {
+            "text": "Only one application needs the logic: use `EVAL` scripts through your client library.",
+            "why": "The script stays in the code of the application. You deploy and test both together."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "A normal command already does the work.",
+            "why": "Commands such as `SET` with `IFEQ` (8.4) or `INCREX` (8.8) are atomic. They need no script to load or to test."
+          },
+          {
+            "text": "The work is long, or its size has no limit.",
+            "why": "All other clients wait until the script ends. After the first write, you cannot stop it safely."
+          },
+          {
+            "text": "The keys are in different hash slots of a cluster.",
+            "why": "Redis refuses a script whose declared keys are in different slots."
+          },
+          {
+            "text": "The logic needs data from a database or an HTTP service.",
+            "why": "The sandbox has no network access. Get the data in the client, and send it in `ARGV`."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "`EVAL` and `EVALSHA`",
+            "chooseWhen": "One application owns the logic, or the server is older than 7.0.",
+            "avoidWhen": "Many applications share the logic, or you cannot handle `NOSCRIPT`."
+          },
+          {
+            "option": "Redis Functions",
+            "chooseWhen": "Several applications share the logic, and you can deploy libraries to each primary.",
+            "avoidWhen": "Nobody can manage a separate deployment, or each application version needs its own logic."
+          },
+          {
+            "option": "`MULTI` and `EXEC`",
+            "chooseWhen": "You know all commands before you start, or conflicts with `WATCH` are rare.",
+            "avoidWhen": "A command needs the result of an earlier command in the same step."
+          },
+          {
+            "option": "Client code with a pipeline",
+            "chooseWhen": "The steps do not need to be atomic, and you want simple tests.",
+            "avoidWhen": "Two clients can change the same key at the same time."
+          },
+          {
+            "option": "One built-in command",
+            "chooseWhen": "A command with the right options exists in your Redis version.",
+            "avoidWhen": "You need a condition that no command supports."
+          }
+        ]
+      },
+      "concerns": [
+        {
+          "id": "r3.4.con.security",
+          "label": "Security",
+          "terms": [
+            {
+              "term": "sandbox",
+              "text": "The limited Lua environment of a script. It has no access to files, the network or other programs."
+            },
+            {
+              "term": "script injection",
+              "text": "An attack that puts code into a script through user input in the script text."
+            },
+            {
+              "term": "ACL",
+              "text": "Access control list: the rules that say which commands, keys and channels a Redis user can use."
+            },
+            {
+              "term": "@scripting",
+              "text": "The ACL category with `EVAL`, `EVALSHA`, `FCALL`, and the `SCRIPT` and `FUNCTION` commands."
+            },
+            {
+              "term": "CVE",
+              "text": "A public number for one known security problem, for example CVE-2025-49844."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r3.4.bp.constant-text",
+              "text": "Keep the script text constant, and send all input in `KEYS` and `ARGV`.",
+              "why": "User input in the text can add its own Redis commands to the script. Each different text also fills the script cache.",
+              "whyNot": "No safe exception for user input. A build step can make different script texts from trusted constants."
+            },
+            {
+              "id": "r3.4.bp.deny-scripting",
+              "text": "Remove the script commands from users that do not need them, with `-@scripting`.",
+              "why": "Most Lua security problems need a user that can run scripts. A user with this category can also delete all libraries with `FUNCTION FLUSH`.",
+              "whyNot": "Many client libraries use scripts for locks, queues and rate limits. Test the application with the limited user first."
+            },
+            {
+              "id": "r3.4.bp.least-privilege",
+              "text": "Give the application user only its key patterns and commands, also when it runs scripts.",
+              "why": "Redis checks the ACL of the caller for each command in a script. A bad script then cannot touch other keys.",
+              "whyNot": "One full-access user is simpler on a local test server. In production, there is no safe exception."
+            },
+            {
+              "id": "r3.4.bp.patch",
+              "text": "Install security releases of Redis soon after they come out.",
+              "why": "The Lua engine had several serious problems, such as CVE-2025-49844 with a CVSS score (severity from 0 to 10) of 9.9 or 10.0.",
+              "whyNot": "Test the release before production. Until then, block the script commands for all users that can work without them."
+            },
+            {
+              "id": "r3.4.bp.limit-input",
+              "text": "Check the size of each argument that controls a loop in a script.",
+              "why": "A caller that sends a very large count can block the server for all clients.",
+              "whyNot": "For fixed internal calls, a limit in the client code can be sufficient."
+            }
+          ],
+          "links": [
+            {
+              "id": "r3.4.link.cve",
+              "title": "Security Advisory: CVE-2025-49844",
+              "url": "https://redis.io/blog/security-advisory-cve-2025-49844/",
+              "source": "Redis blog",
+              "type": "article",
+              "date": "2025-10-03",
+              "visual": "",
+              "about": "The official text about the Lua problem of October 2025: the risk, the fixed versions, and signs of an attack. It gives a score of 10.0; the GitHub advisory gives 9.9. It does not explain the bug in detail.",
+              "covers": [
+                "Security"
+              ]
+            },
+            {
+              "id": "r3.4.link.security-docs",
+              "title": "Redis security",
+              "url": "https://redis.io/docs/latest/operate/oss_and_stack/management/security/",
+              "source": "Redis docs",
+              "type": "docs",
+              "date": "current docs (checked 2026-12-22)",
+              "visual": "",
+              "about": "The security model of Redis. For this topic, read the part on string escaping. It says that normal arguments are safe, and that you must not build a script from untrusted text. It does not explain the sandbox.",
+              "covers": [
+                "Security"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r3.4.q.why-script",
+          "q": "Why do you use a Lua script when you can send the commands from the client?",
+          "a": "A script reads, decides and writes in one atomic step, so two clients cannot mix their steps. It also needs only one round trip for several commands. A pipeline saves round trips too, but it cannot use one result as the input of the next command. The cost is that all other clients wait while the script runs. If one built-in command does the work, use that command."
+        },
+        {
+          "id": "r3.4.q.keys-argv",
+          "q": "What is the difference between `KEYS` and `ARGV`, and why does it matter?",
+          "a": "`KEYS` contains the names of the keys that the script uses. `ARGV` contains all other values. On one server, a script also works with key names in `ARGV`. In Redis Cluster, the client uses the declared keys to find the correct node. An undeclared key can be on another node, and then the script fails. ACL checks before the script also use the declared keys."
+        },
+        {
+          "id": "r3.4.q.noscript",
+          "q": "What goes wrong if your code calls `EVALSHA` and never handles `NOSCRIPT`?",
+          "a": "The code works until the script cache loses the script. This happens after a restart, a failover to a replica, or `SCRIPT FLUSH`. From Redis 7.4, the server also removes old `EVAL` scripts when there are more than 500. Then each call fails with `NOSCRIPT` until somebody loads the script again. Client objects such as `register_script()` in redis-py load the script and try again. In a pipeline, load the script first or send `EVAL`."
+        },
+        {
+          "id": "r3.4.q.rollback",
+          "q": "A script writes two keys, and then its third command fails. What is in the database?",
+          "a": "The first two writes stay. Atomic means that no other client runs a command in the middle. It does not mean that Redis undoes the work after an error. With `redis.call()`, the script stops at the error. With `redis.pcall()`, the script gets the error as a table and can repair the data. The best protection is to check all types and values before the first write."
+        },
+        {
+          "id": "r3.4.q.float",
+          "q": "A script calculates an average of 4.75, but the client gets 4. Why?",
+          "a": "Redis converts a Lua number to an integer reply, and it cuts off the decimal part. It does not round. Return `tostring(value)`, and convert the string in the client. A similar surprise is an array with a `nil` inside, because the reply stops there. A table with named fields becomes an empty array, so return it with `cjson.encode()`."
+        },
+        {
+          "id": "r3.4.q.stuck",
+          "q": "A script runs for one minute in production. What do the other clients see, and what can you do?",
+          "a": "- For the first 5 seconds (the default `busy-reply-threshold`), the other clients get no reply.\n- Then most commands get a `BUSY` error. The script continues.\n- If the script did not write, `SCRIPT KILL` stops it. For a function, use `FUNCTION KILL`.\n- If the script already wrote, Redis replies `UNKILLABLE`. You can wait, or stop the server with `SHUTDOWN NOSAVE`.\n- Afterwards, divide the work into small calls with a limit."
+        },
+        {
+          "id": "r3.4.q.functions-eval",
+          "q": "When do you choose Redis Functions and not `EVAL` scripts?",
+          "a": "Choose Functions when several applications share the same logic. Redis stores the library with the data, and it sends it to replicas. Clients call a name, so there is no hash and no `NOSCRIPT` error. The cost is a separate deployment, and in Redis Cluster you must load the library on each primary. Choose `EVAL` scripts when one application owns the logic and deploys it with its own code."
+        },
+        {
+          "id": "r3.4.q.determinism",
+          "q": "Can a script call `TIME` and then write the result? How do the replicas stay the same?",
+          "a": "Yes. Redis uses effects replication, so it sends the final write commands to the replicas, not the script. The replicas do not call `TIME` themselves. Before Redis 5.0, the default mode sent the script text, and Redis refused such scripts. Redis 7.0 removed the old mode. A script with many writes still sends many commands to each replica."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r3.4.pr.cache",
+          "task": "On an empty test server, run `SCRIPT LOAD \"return redis.call('INCR', KEYS[1])\"`. Call the returned hash with `EVALSHA <hash> 1 hits`. Run `SCRIPT FLUSH`, and call it again.",
+          "check": "The first `EVALSHA` returns `(integer) 1`. After the flush, it returns `(error) NOSCRIPT No matching script. Please use EVAL.`"
+        },
+        {
+          "id": "r3.4.pr.no-rollback",
+          "task": "Run `SET str hello` and `DEL x y`. Then run `EVAL \"redis.call('SET',KEYS[1],1); redis.call('LPUSH',KEYS[2],1); redis.call('SET',KEYS[3],1)\" 3 x str y`. Run `MGET x y`.",
+          "check": "`EVAL` returns a `WRONGTYPE` error. `MGET` returns `1` for `x` and `(nil)` for `y`, so the first write stayed."
+        },
+        {
+          "id": "r3.4.pr.kill",
+          "task": "Use a test server that you can delete. In one terminal, run `EVAL \"while true do end\" 0`. Wait 5 seconds, and run `PING` and `SCRIPT KILL` in a second terminal. Repeat with `redis.call('SET',KEYS[1],1)` before the loop and one key.",
+          "check": "The first time, `PING` returns a `BUSY` error and `SCRIPT KILL` returns `OK`. The second time, `SCRIPT KILL` returns an `UNKILLABLE` error. Remove the test server at the end."
+        },
+        {
+          "id": "r3.4.pr.function",
+          "task": "Write a library `mylib` with one function `hello` that returns `'hi ' .. args[1]`. Load it with `FUNCTION LOAD`. Run `EVAL \"return 1\" 0`, then `SAVE`, and restart the server. Call `FCALL hello 0 Sam`.",
+          "check": "`FCALL` returns `\"hi Sam\"` after the restart. `INFO memory` shows `number_of_functions:1` and `number_of_cached_scripts:0`."
+        },
+        {
+          "id": "r3.4.pr.injection",
+          "task": "Run `SET victim 1`. The input is `x') redis.call('DEL','victim') --`. Put it into the text of `EVAL \"redis.call('SET','name','INPUT')\" 0` in place of `INPUT`. Run `EXISTS victim`. Then run `SET victim 1` again. Send the same input as an argument: `EVAL \"redis.call('SET','name',ARGV[1])\" 0 \"<input>\"`.",
+          "check": "With the input in the text, `EXISTS victim` returns `(integer) 0`. With `ARGV[1]`, `victim` stays, and `GET name` returns the complete input as a string."
+        }
+      ]
+    },
+    {
+      "id": "r3.5",
+      "title": "Pub/Sub and keyspace notifications",
+      "before": [
+        "r3.1"
+      ],
+      "plain": "Pub/Sub is like a live radio show. Everybody who listens now hears it, and a person who turns on the radio later does not. Keyspace notifications are a radio channel on which Redis itself reports changes to its keys.",
+      "subtopics": [
+        {
+          "id": "r3.5.sub.channels",
+          "label": "Channels and patterns",
+          "details": "**Pub/Sub** means publish and subscribe. A publisher sends a message to a named **channel**, and Redis sends a copy to each client that listens. This copy to many clients is a **fan-out**.\n\n- `SUBSCRIBE news.art` listens to one channel. You can name several channels.\n- `PSUBSCRIBE news.*` listens to all channels whose names match a glob pattern.\n- `PUBLISH news.art \"hello\"` sends a message and returns the number of deliveries. The number includes only the clients of the node that got the command.\n\nA client with both subscriptions above gets the message two times, and `PUBLISH` counts both.\n\nChannels are not keys. You do not create them, they have no TTL, and `SELECT` does not separate them. A message from database 5 also arrives at a client in database 0. Put the environment in the channel name, for example `prod:news`.\n\nEach `PUBLISH` compares the channel with all patterns on the server. Many different patterns thus make each publish slower."
+        },
+        {
+          "id": "r3.5.sub.delivery",
+          "label": "At-most-once delivery",
+          "details": "Delivery is **at most once**: a message arrives one time or not at all. Redis does not store it.\n\n- No client listens: the message is gone, and `PUBLISH` returns `0`.\n- A client disconnects for one second: it loses all messages of that second.\n- A client gets a message and crashes: Redis does not send it again.\n\nThere is no acknowledgement and no history. The return value of `PUBLISH` counts deliveries on one node. It does not show that a client did the work. In Redis Cluster, or with replicas, `0` can also mean that the subscribers are on other nodes.\n\nA common solution is to store the data first and then publish a short signal. After each reconnect, the client reads the stored state again. If each message is important, use a stream (topic R2.6)."
+        },
+        {
+          "id": "r3.5.sub.connections",
+          "label": "Subscriber connections",
+          "details": "A subscribed connection receives messages at any time, without a request. What else it can do depends on the protocol version:\n\n- **RESP2:** the connection accepts only the subscribe and unsubscribe commands, `PING`, `QUIT` and `RESET`. Other commands return an error.\n- **RESP3:** messages arrive as a separate push type, so the connection can also run normal commands.\n\nIn both cases, use one connection only for messages. Do not take it from the pool for normal commands and then return it while it is subscribed.\n\nIn redis-py, `r.pubsub()` makes an object with its own connection. Read it in a loop with `get_message()` or `listen()`. After a reconnect, most clients subscribe again by themselves, but the messages in between are lost.\n\nThe `timeout` setting of the server does not close idle Pub/Sub clients."
+        },
+        {
+          "id": "r3.5.sub.slow",
+          "label": "Slow subscribers",
+          "details": "Redis keeps the unsent messages of each client in an **output buffer** in memory. If a subscriber reads too slowly, its buffer grows.\n\nThe default limit is `client-output-buffer-limit pubsub 32mb 8mb 60`:\n\n- **Hard limit:** at 32 MB, Redis closes the connection.\n- **Soft limit:** if the buffer stays at 8 MB or more for 60 seconds, Redis closes the connection.\n\nThe client then loses all messages in the buffer. It connects again and seems healthy, but there is a gap.\n\nThe usual cause is slow work in the message handler, for example a database write. Put the message in a queue inside the process and read the next one at once. A higher limit only delays the problem, and many slow clients can fill the memory of the server."
+        },
+        {
+          "id": "r3.5.sub.cluster",
+          "label": "Pub/Sub in Cluster",
+          "details": "With normal Pub/Sub in Redis Cluster, a client can subscribe and publish on any node. To make this work, the node that gets a `PUBLISH` sends the message to **all** other nodes. More nodes thus cause more internal traffic, not more capacity.\n\n**Sharded Pub/Sub** (from 7.0) solves this. Redis assigns each channel to a hash slot, like a key:\n\n- `SSUBSCRIBE orders:eu` and `SPUBLISH orders:eu \"new\"` must go to the shard that owns the slot. Another shard returns `MOVED`.\n- The message stays in that shard: the primary and its replicas.\n- One `SSUBSCRIBE` can name several channels only if they are in one slot. Use a hash tag, for example `{eu}:orders` and `{eu}:stock`.\n- There are no patterns.\n\n`PUBLISH` and `SPUBLISH` are separate. A client with `SUBSCRIBE orders:eu` does not get a message from `SPUBLISH orders:eu`. When a slot moves to another shard, Redis sends a `sunsubscribe` message to the subscribers. The client must then subscribe on the new shard."
+        },
+        {
+          "id": "r3.5.sub.keyspace",
+          "label": "Keyspace notifications",
+          "details": "Redis can publish a message when a key changes. These **keyspace notifications** are off by default, because they use some CPU time. Turn them on with `CONFIG SET notify-keyspace-events KEA`.\n\nA command such as `SET foo 1` then sends two messages:\n\n- `__keyspace@0__:foo` with the message `set`. Use it to watch one key.\n- `__keyevent@0__:set` with the message `foo`. Use it to watch one type of event.\n\nThe setting is a list of letters:\n\n- `K` and `E` select the two channel types. Without one of them, you get none of these messages.\n- Other letters select events: `x` expired, `e` evicted, `g` general commands such as `DEL`, `$` strings, `h` hashes.\n- `A` means most events. It does not include `m` (a read of a missing key), `n` (new key), `o` (overwritten) and `c` (type changed). The last two are from 8.2.\n\nThe message has the key name and the event, but not the value. In Redis Cluster, each node sends only the events of its own keys. Subscribe to each primary to see all events."
+        },
+        {
+          "id": "r3.5.sub.expired",
+          "label": "Expired events",
+          "details": "An `expired` event means that Redis **deleted** the key. It does not mean that the TTL ended at this moment.\n\nTopic R1.2 explains the two ways to delete a key: a command touches it, or the background cycle finds it. The event comes only then. If many keys have a TTL, there can be a long delay.\n\n- To watch, use `CONFIG SET notify-keyspace-events Ex` and `SUBSCRIBE __keyevent@0__:expired`.\n- The value is already gone when the event arrives. Keep a copy under another key if you need it.\n- All subscribers get the event. With three workers, the same job can run three times.\n- A replica does not expire keys itself. It gets a `DEL` from the primary, so it reports `del`, not `expired`.\n\nDelivery is still at most once. Do not use this event as the only timer for important work. Use a sorted set with the due time as the score, and read it regularly."
+        },
+        {
+          "id": "r3.5.sub.subkey",
+          "label": "Subkey notifications",
+          "details": "A keyspace notification for a hash tells you the key, but not the field. **Subkey notifications** (from 8.8) also tell you the field. The subkey is a field of a hash. From 8.12, it can also be a member of a set, but only for commands and events with member TTLs. For example, `SADDEX` sends it, and `SADD` does not.\n\nFour new letters select the channel types: `S`, `T`, `I` and `V`. Add `h` for hashes or `s` for sets. With `CONFIG SET notify-keyspace-events STh`, the command `HSET cart:1 tea 1 milk 2` sends:\n\n- `__subkeyspace@0__:cart:1` with the message `hset|3:tea,4:milk`\n- `__subkeyevent@0__:hset` with the message `6:cart:1|3:tea,4:milk`\n\nThe number before each name is its length in bytes. Read the names with these lengths, because a name can contain a comma.\n\nThe new letters are independent of `K` and `E`. Subkey notifications work with hash-field TTLs too: an `hexpired` event names the fields that Redis deleted."
+        },
+        {
+          "id": "r3.5.sub.operations",
+          "label": "Operations",
+          "details": "Operations means the daily care of the running server. For Pub/Sub, you watch who listens, how many clients the server closes, and which notifications are on.\n\n- `PUBSUB CHANNELS` lists the channels with at least one exact subscriber.\n- `PUBSUB NUMSUB news.art` gives the number of exact subscribers. `PUBSUB NUMPAT` gives the number of different patterns.\n- `PUBSUB SHARDCHANNELS` and `PUBSUB SHARDNUMSUB` do the same for sharded channels.\n- `CLIENT LIST TYPE pubsub` shows each subscriber. The field `omem` is the size of its output buffer.\n- `INFO stats` has `client_output_buffer_limit_disconnections`.\n\nIn Redis Cluster, the `PUBSUB` commands report only the node that you ask. The concern below gives the terms and the best practices."
+        }
+      ],
+      "links": {
+        "basic": [
+          {
+            "id": "r3.5.link.pubsub-docs",
+            "title": "Redis Pub/sub",
+            "url": "https://redis.io/docs/latest/develop/pubsub/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "diagram",
+            "about": "The main page. It covers channels, patterns, at-most-once delivery, the message format and sharded Pub/Sub. One diagram shows the message flow between two clients, and one shows a double delivery. It does not cover output buffers.",
+            "covers": [
+              "Channels and patterns",
+              "At-most-once delivery",
+              "Subscriber connections",
+              "Pub/Sub in Cluster"
+            ]
+          },
+          {
+            "id": "r3.5.link.use-case",
+            "title": "Redis pub/sub messaging",
+            "url": "https://redis.io/docs/latest/develop/use-cases/pub-sub/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A short page on when to use Pub/Sub and when to use a stream. An animation shows the fan-out from a shop to three services. The course author read the text, but did not watch the animation. It has no failure cases.",
+            "covers": [
+              "Channels and patterns",
+              "At-most-once delivery"
+            ]
+          },
+          {
+            "id": "r3.5.link.video",
+            "title": "8. Redis Publish Subscribe Command| Redis Cli",
+            "url": "https://www.youtube.com/watch?v=fPnumTW1Mqc",
+            "source": "Coding with Harish (YouTube)",
+            "type": "video",
+            "date": "2026-01-04",
+            "visual": "video",
+            "about": "A 6-minute demonstration of `SUBSCRIBE`, `PUBLISH` and `PSUBSCRIBE` in `redis-cli` with several subscribers. The course author checked the description, but not the full video. The description does not mention lost messages or Cluster.",
+            "covers": [
+              "Channels and patterns"
+            ]
+          }
+        ],
+        "moderate": [
+          {
+            "id": "r3.5.link.keyspace-docs",
+            "title": "Redis keyspace notifications",
+            "url": "https://redis.io/docs/latest/develop/pubsub/keyspace-notifications/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The full guide: the two channel types, the setting letters, the events of each command, the timing of `expired`, and events in a cluster. The letter list omits `b` (bitmaps) and the subkey letters. The page does not mention that a replica reports `del` for an expired key.",
+            "covers": [
+              "Keyspace notifications",
+              "Expired events"
+            ]
+          },
+          {
+            "id": "r3.5.link.voroa",
+            "title": "Redis Pub Sub Explained: How It Works and Where It Breaks",
+            "url": "https://getvoroa.com/blog/redis-pub-sub/",
+            "source": "Voroa blog (Sagar Tayde)",
+            "type": "article",
+            "date": "2026-11-07",
+            "visual": "diagram",
+            "about": "Three tests on Redis 8.10.3: a subscriber that goes offline, 100 subscribers, and a subscriber that stops reading. Redis closed the slow client after about 34 MB. It includes a fan-out diagram and code for ioredis and redis-py. The company sells Redis hosting, and the tests ran on one laptop.",
+            "covers": [
+              "Channels and patterns",
+              "At-most-once delivery",
+              "Subscriber connections",
+              "Slow subscribers"
+            ]
+          },
+          {
+            "id": "r3.5.link.redis-py",
+            "title": "Redis pub/sub with redis-py",
+            "url": "https://redis.io/docs/latest/develop/use-cases/pub-sub/redis-py/",
+            "source": "Redis docs",
+            "type": "tutorial",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A small Python application with one connection for each subscriber, patterns, a background thread and the `PUBSUB` commands. It does not cover reconnects or sharded channels in detail.",
+            "covers": [
+              "Subscriber connections",
+              "Operations"
+            ]
+          },
+          {
+            "id": "r3.5.link.subkey-docs",
+            "title": "Redis subkey notifications",
+            "url": "https://redis.io/docs/latest/develop/pubsub/subkeyspace-notifications/",
+            "source": "Redis docs",
+            "type": "docs",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "The four channel types from Redis 8.8, the message format, the setting letters, and a table of the commands that send these events. It gives no numbers for the cost.",
+            "covers": [
+              "Subkey notifications"
+            ]
+          },
+          {
+            "id": "r3.5.link.spublish",
+            "title": "SPUBLISH",
+            "url": "https://redis.io/docs/latest/commands/spublish/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A short reference for sharded messages: the slot rule and the delivery to all nodes of one shard. It does not show the `MOVED` error or a moved slot.",
+            "covers": [
+              "Pub/Sub in Cluster"
+            ]
+          },
+          {
+            "id": "r3.5.link.pubsub-channels",
+            "title": "PUBSUB CHANNELS",
+            "url": "https://redis.io/docs/latest/commands/pubsub-channels/",
+            "source": "Redis docs",
+            "type": "reference",
+            "date": "current docs (checked 2026-12-22)",
+            "visual": "",
+            "about": "A short reference. Read the note on Redis Cluster: the reply has only the channels of the node that you ask. The other `PUBSUB` commands have their own pages.",
+            "covers": [
+              "Operations"
+            ]
+          }
+        ],
+        "expert": [
+          {
+            "id": "r3.5.link.centrifugo",
+            "title": "Scaling Redis Pub/Sub to Millions of Channels and Hundreds of Subscriber Nodes",
+            "url": "https://centrifugal.dev/blog/2026/06/29/scaling-redis-pub-sub",
+            "source": "Centrifugo blog",
+            "type": "article",
+            "date": "2026-06-29",
+            "visual": "interactive",
+            "about": "The best page on scaling. Controls on the page compare normal and sharded Pub/Sub for different cluster sizes. In its benchmark, one Redis instance delivered about 650000 messages per second, and a normal 3-node cluster became slow near 400000. It does not cover keyspace notifications.",
+            "covers": [
+              "Slow subscribers",
+              "Pub/Sub in Cluster"
+            ]
+          },
+          {
+            "id": "r3.5.link.notify-c",
+            "title": "redis/src/notify.c (8.12.2)",
+            "url": "https://github.com/redis/redis/blob/8.12.2/src/notify.c",
+            "source": "Redis source on GitHub",
+            "type": "repo",
+            "date": "2026-12-08",
+            "visual": "",
+            "about": "About 300 lines of C that build all notification channels. The comment above `notifyKeyspaceEventImpl` gives the four subkey formats. The code calls the local publish function only, so other cluster nodes do not get the event.",
+            "covers": [
+              "Keyspace notifications",
+              "Subkey notifications"
+            ]
+          },
+          {
+            "id": "r3.5.link.pubsub-c",
+            "title": "redis/src/pubsub.c (8.12.2)",
+            "url": "https://github.com/redis/redis/blob/8.12.2/src/pubsub.c",
+            "source": "Redis source on GitHub",
+            "type": "repo",
+            "date": "2026-12-08",
+            "visual": "",
+            "about": "The code of `PUBLISH` and the subscriptions. `pubsubPublishMessageInternal` shows the loop over all patterns, and that sharded messages ignore patterns. It needs some knowledge of C.",
+            "covers": [
+              "Channels and patterns",
+              "Pub/Sub in Cluster"
+            ]
+          }
+        ],
+        "more": [],
+        "notRecommended": [
+          {
+            "id": "r3.5.link.oneuptime",
+            "title": "How to Enable Keyspace Notifications in Redis",
+            "url": "https://oneuptime.com/blog/post/2026-03-31-redis-how-to-enable-keyspace-notifications-in-redis/view",
+            "source": "OneUptime blog",
+            "type": "article",
+            "date": "2026-03-31",
+            "visual": "",
+            "about": "A step-by-step guide to the setting, with `redis-cli` and Python examples.",
+            "covers": [
+              "Keyspace notifications",
+              "Expired events"
+            ],
+            "reason": "It gives `Kx` for expiry events, but its own example listens on the `__keyevent@0__:expired` channel, which needs `Ex`. It also says that the event comes when the TTL reaches 0. The docs say that it comes when Redis deletes the key."
+          }
+        ]
+      },
+      "blogs": [
+        {
+          "id": "r3.5.blog.canva-pointers",
+          "title": "Real-time mouse pointers",
+          "url": "https://www.canva.dev/blog/engineering/realtime-mouse-pointers/",
+          "company": "Canva",
+          "source": "Canva Engineering Blog",
+          "date": "2024-08-15",
+          "problem": "Canva wanted to send the mouse position of each user to the other users of a design, 3 times per second. The backend servers exchanged these positions through Redis Pub/Sub. The Lettuce client library sent each command to the network immediately, and this used Redis CPU time.",
+          "change": "The team turned off the automatic flush in Lettuce. The servers then collected Pub/Sub commands for a set time interval and sent them together.",
+          "result": "The team observed a 30% reduction in Redis CPU consumption. The post does not give the interval or the effect on latency. Separately, the post reports 27% CPU at peak on one Redis instance, with about 100,000 position updates per second. Canva used one separate Redis node for Pub/Sub, because version 6.2 had no sharded Pub/Sub.",
+          "covers": [
+            "Pub/Sub in Cluster",
+            "Channels and patterns"
+          ]
+        }
+      ],
+      "choose": {
+        "when": [
+          {
+            "text": "All connected clients need the same message now, for example a chat message or a live score.",
+            "why": "One `PUBLISH` reaches all subscribers, and the publisher does not need a list of them."
+          },
+          {
+            "text": "You send a signal to many app servers to delete an entry from their local caches.",
+            "why": "A lost signal only leaves old data until the TTL of the local entry ends."
+          },
+          {
+            "text": "The next message replaces the last one, for example a progress value or a mouse position.",
+            "why": "A lost message has almost no effect, because a new one comes soon."
+          }
+        ],
+        "avoid": [
+          {
+            "text": "Each message must arrive, for example an order or a payment.",
+            "why": "Redis does not store messages, so each reconnect can lose some."
+          },
+          {
+            "text": "Each job must go to only one worker.",
+            "why": "All subscribers get each message, so each worker does the same job."
+          },
+          {
+            "text": "Clients are often offline, for example mobile phones.",
+            "why": "There is no history to read after the client connects again."
+          },
+          {
+            "text": "A subscriber does slow work for each message.",
+            "why": "Its output buffer grows until Redis closes the connection."
+          }
+        ],
+        "alternatives": [
+          {
+            "option": "Pub/Sub",
+            "chooseWhen": "Connected clients need a message now, and a loss is acceptable.",
+            "avoidWhen": "You need history, a retry or an acknowledgement."
+          },
+          {
+            "option": "Sharded Pub/Sub",
+            "chooseWhen": "You use Redis Cluster, and the message rate is high.",
+            "avoidWhen": "You need patterns, or your client library does not support it."
+          },
+          {
+            "option": "Stream",
+            "chooseWhen": "Clients must read missed messages later. Topic R2.6 has the details.",
+            "avoidWhen": "You need only a short signal, and stored entries have no use."
+          },
+          {
+            "option": "List",
+            "chooseWhen": "Each job goes to one worker, with a simple queue.",
+            "avoidWhen": "Several independent clients need the same message."
+          },
+          {
+            "option": "Message broker such as RabbitMQ or Kafka",
+            "chooseWhen": "You need long storage on disk, routing rules, or delivery guarantees between many teams.",
+            "avoidWhen": "The load is small, and Redis already runs in your system."
+          }
+        ]
+      },
+      "concerns": [
+        {
+          "id": "r3.5.con.operations",
+          "label": "Operations",
+          "terms": [
+            {
+              "term": "output buffer",
+              "text": "The memory in which Redis keeps replies and messages that it did not send to a client yet."
+            },
+            {
+              "term": "hard limit",
+              "text": "The buffer size at which Redis closes the connection at once."
+            },
+            {
+              "term": "soft limit",
+              "text": "A smaller buffer size. Redis closes the connection if the buffer stays above it for a set time."
+            },
+            {
+              "term": "omem",
+              "text": "The field in `CLIENT LIST` with the output buffer memory of one client."
+            },
+            {
+              "term": "fan-out",
+              "text": "One message that becomes many copies, one for each subscriber."
+            }
+          ],
+          "practices": [
+            {
+              "id": "r3.5.bp.fast-handler",
+              "text": "Do almost no work in the message handler. Put the message in a queue in the process, and read the next one.",
+              "why": "A slow handler fills the output buffer, and Redis then closes the connection.",
+              "whyNot": "If messages are rare and the work is short, a direct handler is simpler."
+            },
+            {
+              "id": "r3.5.bp.watch-disconnects",
+              "text": "Create an alert on `client_output_buffer_limit_disconnections` in `INFO stats`.",
+              "why": "The client connects again by itself, so this counter is often the clearest sign of lost messages.",
+              "whyNot": "The counter includes all client types, also replicas. Use the server log to find the client."
+            },
+            {
+              "id": "r3.5.bp.resync",
+              "text": "After each reconnect, read the current state from Redis or the database.",
+              "why": "Messages during the gap are lost, and the client cannot see how many.",
+              "whyNot": "If the next message replaces the old state in a short time, you can wait for it."
+            },
+            {
+              "id": "r3.5.bp.few-events",
+              "text": "Turn on only the notification letters that you need, for example `Ex`.",
+              "why": "With `KEA`, one `SET` sends two messages. On a busy server, this costs CPU time on the main thread.",
+              "whyNot": "On a test server, `KEA` is useful to see which events a command sends."
+            },
+            {
+              "id": "r3.5.bp.persist-config",
+              "text": "Write `notify-keyspace-events` in the configuration of each node, also on replicas.",
+              "why": "Without `CONFIG REWRITE`, a `CONFIG SET` value lasts only until a restart. After a failover, a replica without the setting sends no events.",
+              "whyNot": "For a short test, `CONFIG SET` is sufficient. Some managed services use their own settings page."
+            }
+          ],
+          "links": [
+            {
+              "id": "r3.5.link.clients-docs",
+              "title": "Redis client handling",
+              "url": "https://redis.io/docs/latest/develop/reference/clients/",
+              "source": "Redis docs",
+              "type": "docs",
+              "date": "current docs (checked 2026-12-22)",
+              "visual": "",
+              "about": "Read the parts on output buffer limits, client eviction and timeouts. The page gives the default limits for normal clients, Pub/Sub clients and replicas. It explains the `omem` field of `CLIENT LIST`. It does not show the counter of closed connections in `INFO`.",
+              "covers": [
+                "Slow subscribers",
+                "Operations"
+              ]
+            },
+            {
+              "id": "r3.5.link.info-cmd",
+              "title": "INFO",
+              "url": "https://redis.io/docs/latest/commands/info/",
+              "source": "Redis docs",
+              "type": "reference",
+              "date": "current docs (checked 2026-12-22)",
+              "visual": "",
+              "about": "The list of all `INFO` fields. For this topic, read `pubsub_clients`, `pubsub_channels`, `pubsub_patterns` and `client_output_buffer_limit_disconnections`. It does not give normal values.",
+              "covers": [
+                "Operations"
+              ]
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "id": "r3.5.q.offline",
+          "q": "A subscriber is offline for 10 seconds. What happens to the messages of that time?",
+          "a": "They are lost for this subscriber. Redis sends a message only to the clients that listen at that moment, and it does not store it. `PUBLISH` returns the number of deliveries on its own node. On a single server, `0` shows that nobody listened. If the client needs the lost messages, use a stream. If it needs only the current state, store the state in a key and read it after each reconnect."
+        },
+        {
+          "id": "r3.5.q.connection",
+          "q": "Why does a subscriber usually need its own connection?",
+          "a": "With RESP2, a subscribed connection accepts only subscribe commands, `PING`, `QUIT` and `RESET`. A `GET` on it returns an error. With RESP3, messages have their own push type, so normal commands also work. A separate connection is still the clear choice, because a large message flow delays the other replies. Do not return a subscribed connection to the pool."
+        },
+        {
+          "id": "r3.5.q.double",
+          "q": "`PUBLISH` returns 2, but only one client listens. How is this possible?",
+          "a": "The client has two subscriptions that match the channel. For example, it used `SUBSCRIBE news.art` and `PSUBSCRIBE news.*`. Redis sends the message once for each match, so the client gets it two times. The first copy has the type `message`, and the second has the type `pmessage`. The client must accept this, or use only one of the two subscriptions."
+        },
+        {
+          "id": "r3.5.q.slow",
+          "q": "What goes wrong if a message handler writes each message to a slow database?",
+          "a": "The client reads its connection too slowly, and its output buffer on the server grows. At 32 MB, or after 60 seconds at 8 MB or more, Redis closes the connection. These are the default limits. All messages in the buffer are lost. The client library connects again, so the application looks healthy. Move the slow work to a queue, and watch `client_output_buffer_limit_disconnections`."
+        },
+        {
+          "id": "r3.5.q.expired-timer",
+          "q": "What goes wrong if you use `expired` events to cancel unpaid orders after 15 minutes?",
+          "a": "- The event comes when Redis deletes the key, and this can be later than the end of the TTL.\n- If the worker is offline at that moment, the event is lost, and the order stays open.\n- With several workers, each one gets the event and cancels the order.\n- The value is gone, so the worker sees only the key name.\n\nUse a sorted set with the due time as the score. A worker reads the due orders regularly."
+        },
+        {
+          "id": "r3.5.q.cluster-scale",
+          "q": "Why does normal Pub/Sub not become faster when you add nodes to a Redis Cluster?",
+          "a": "A subscriber can be on any node, so each node sends each published message to all other nodes. All nodes then do the work for all messages. New nodes add traffic, but no Pub/Sub capacity. Sharded Pub/Sub gives each channel a hash slot, and the message stays in one shard. The clients must then use `SSUBSCRIBE` and `SPUBLISH`, and they cannot use patterns."
+        },
+        {
+          "id": "r3.5.q.cluster-events",
+          "q": "You subscribe to `__keyevent@0__:expired` on one node of a cluster and miss most events. Why?",
+          "a": "Notifications are different from `PUBLISH`. Each node sends the events of its own keys only to its own subscribers. The node does not forward them to other nodes. You must open one subscription to each primary. When the cluster gets a new primary, the client must subscribe there too. Also check that `notify-keyspace-events` is on for each node."
+        },
+        {
+          "id": "r3.5.q.no-events",
+          "q": "You set `notify-keyspace-events` to `A`, but no message arrives. What is wrong?",
+          "a": "`A` selects the types of events, but not the channels. You must add `K` for `__keyspace` channels or `E` for `__keyevent` channels. `KEA` turns on both. If you still miss events, remember that `A` does not include the letters `m`, `n`, `o` and `c`. Also, a command that changes nothing sends no event, for example `DEL` on a missing key."
+        }
+      ],
+      "explainers": [],
+      "practice": [
+        {
+          "id": "r3.5.pr.fanout",
+          "task": "Open four terminals on a test server. Run `SUBSCRIBE news.art` in two of them and `PSUBSCRIBE news.*` in the third. In the fourth, run `PUBLISH news.art hello`, `PUBSUB NUMSUB news.art` and `PUBSUB NUMPAT`.",
+          "check": "`PUBLISH` returns `(integer) 3`. `NUMSUB` returns `news.art` and `(integer) 2`, and `NUMPAT` returns `(integer) 1`. Close all subscribers, and `PUBLISH` returns `(integer) 0`."
+        },
+        {
+          "id": "r3.5.pr.late-expired",
+          "task": "Start a test container: `docker run -d --name ps redis:8.12.2 redis-server --enable-debug-command local`. Use `docker exec -it ps redis-cli` in two terminals. In the first, run `CONFIG SET notify-keyspace-events Ex` and `SUBSCRIBE __keyevent@0__:expired`. In the second, run `DEBUG SET-ACTIVE-EXPIRE 0` and `SET k v PX 1000`. Wait 10 seconds, and run `GET k`.",
+          "check": "No event comes during the 10 seconds, because the background cycle is off. `GET k` returns `(nil)`, and the event with the message `k` arrives at that moment."
+        },
+        {
+          "id": "r3.5.pr.slow-client",
+          "task": "On a test server in Docker, run `CONFIG SET client-output-buffer-limit \"pubsub 1mb 512kb 10\"`. In the container, start a subscriber and stop its process: `redis-cli SUBSCRIBE slow >/dev/null & sleep 1; kill -STOP $!`. Then run `redis-benchmark -n 50000 -q PUBLISH slow $(printf 'x%.0s' $(seq 1000))`.",
+          "check": "`PUBSUB NUMSUB slow` changes from 1 to 0. `INFO stats` shows `client_output_buffer_limit_disconnections:1`. The server log has a line with `omem=` for this client. Remove the test server at the end."
+        },
+        {
+          "id": "r3.5.pr.subkey",
+          "task": "On a test server with Redis 8.8 or later, run `CONFIG SET notify-keyspace-events STh`. Run `PSUBSCRIBE __subkey*` in one terminal and `HSET cart:1 tea 1 milk 2` in another.",
+          "check": "Two messages arrive. The message on `__subkeyspace@0__:cart:1` is `hset|3:tea,4:milk`. The message on `__subkeyevent@0__:hset` is `6:cart:1|3:tea,4:milk`."
+        }
+      ]
+    }
+  ]
+}
